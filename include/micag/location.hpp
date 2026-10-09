@@ -3,7 +3,13 @@
 // (include/micag/location.hpp)
 //
 // Fused Location Provider Bridge (Clean-Room IFusedLocationProvider)
+//
+// Organization: Barrer Software | Ecosystem: MicaNT-Kernel (GitHub)
+// Standard: ISO C++23 | Zero Dependencies | Clean-Room Provenance
 // ============================================================================
+
+#ifndef MICAG_LOCATION_HPP
+#define MICAG_LOCATION_HPP
 
 #pragma once
 
@@ -40,3 +46,5 @@ private:
 };
 
 } // namespace micag
+
+#endif // MICAG_LOCATION_HPP

@@ -3,7 +3,13 @@
 // (include/micag/notifications.hpp)
 //
 // Desktop Push Notification Bridge
+//
+// Organization: Barrer Software | Ecosystem: MicaNT-Kernel (GitHub)
+// Standard: ISO C++23 | Zero Dependencies | Clean-Room Provenance
 // ============================================================================
+
+#ifndef MICAG_NOTIFICATIONS_HPP
+#define MICAG_NOTIFICATIONS_HPP
 
 #pragma once
 
@@ -35,3 +41,5 @@ private:
 };
 
 } // namespace micag
+
+#endif // MICAG_NOTIFICATIONS_HPP

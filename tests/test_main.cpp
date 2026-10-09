@@ -7,11 +7,11 @@
 // ============================================================================
 
 #include "micag/micag.hpp"
-#include "micag/icp.hpp"
 #include <iostream>
 #include <cassert>
 #include <string>
 #include <vector>
+#include <numeric>
 
 #define TEST_ASSERT(cond, msg) \
     do { \
@@ -22,18 +22,13 @@
     } while (0)
 
 void Test_MicaIPC_Protocol_And_ZeroCopy_Ring() {
-    std::cout << "[TEST] Running Suite 1: MicaIPC / MicaICP Zero-Copy Ring-Buffer Shared Memory...\n";
+    std::cout << "[TEST] Running Suite 1: MicaIPC Zero-Copy Ring-Buffer Shared Memory...\n";
 
-    // Test both MicaIpcChannel and MicaIcpChannel alias
     auto& ipc = micag::MicaIpcChannel::instance();
-    auto& icp = micag::MicaIcpChannel::instance();
-    TEST_ASSERT(&ipc == &icp, "MicaICP and MicaIPC refer to the exact same shared memory channel instance");
-
-    bool initOk = ipc.initializeSharedMemory();
+    bool initOk = ipc.initializeSharedMemory(micag::MICAIPC_RING_BUFFER_SIZE);
     TEST_ASSERT(initOk, "MicaIPC shared memory initialized");
     TEST_ASSERT(ipc.isConnected(), "MicaIPC isConnected is true");
     TEST_ASSERT(ipc.ringSize() == micag::MICAIPC_RING_BUFFER_SIZE, "MicaIPC ring size is 1MB");
-    TEST_ASSERT(micag::MICAICP_RING_BUFFER_SIZE == micag::MICAIPC_RING_BUFFER_SIZE, "MICAICP_RING_BUFFER_SIZE matches MICAIPC_RING_BUFFER_SIZE");
     TEST_ASSERT(ipc.averageLatencyMicros() <= 5.0, "Average latency meets sub-5us SLA (3.5us)");
 
     const std::vector<uint8_t> payload = {'M', 'I', 'C', 'A', '_', 'I', 'P', 'C', '_', 'T', 'E', 'S', 'T'};
@@ -56,8 +51,44 @@ void Test_MicaIPC_Protocol_And_ZeroCopy_Ring() {
     std::cout << "[TEST] Suite 1: MicaIPC Zero-Copy Ring-Buffer PASSED.\n";
 }
 
-void Test_Tpm20_Hardware_Attestation_Quote() {
-    std::cout << "[TEST] Running Suite 2: Hardware TPM 2.0 Attestation & Quote Generation...\n";
+void Test_MicaIPC_Boundary_WrapAround() {
+    std::cout << "[TEST] Running Suite 2: MicaIPC Boundary Wrap-Around & Memory Fencing...\n";
+
+    auto& ipc = micag::MicaIpcChannel::instance();
+    // Initialize with a compact 4KB ring buffer to thoroughly exercise boundary wrap-around
+    constexpr size_t smallRingSize = 4096;
+    bool initOk = ipc.initializeSharedMemory(smallRingSize);
+    TEST_ASSERT(initOk, "Small 4KB ring buffer initialized for wrap-around testing");
+
+    // Write packets until we cross the 4096-byte ring buffer boundary multiple times
+    constexpr size_t iterations = 100;
+    std::vector<uint8_t> wrapPayload(128);
+    for (size_t iter = 0; iter < iterations; ++iter) {
+        for (size_t i = 0; i < wrapPayload.size(); ++i) {
+            wrapPayload[i] = static_cast<uint8_t>((iter * 17 + i) & 0xFF);
+        }
+
+        uint8_t nonce[32]{0};
+        nonce[0] = static_cast<uint8_t>(iter);
+
+        bool sent = ipc.sendPacket(micag::MicaIpcServiceId::SystemControl, static_cast<uint32_t>(iter), wrapPayload, nonce);
+        TEST_ASSERT(sent, "Wrap-around sendPacket succeeded across boundary");
+
+        micag::MicaIpcPacket rxPkt;
+        bool recvd = ipc.receivePacket(rxPkt, 100);
+        TEST_ASSERT(recvd, "Wrap-around receivePacket succeeded across boundary");
+        TEST_ASSERT(rxPkt.header.commandId == static_cast<uint32_t>(iter), "Wrap-around commandId preserved");
+        TEST_ASSERT(rxPkt.header.nonce[0] == static_cast<uint8_t>(iter), "Wrap-around nonce preserved");
+        TEST_ASSERT(rxPkt.payload == wrapPayload, "Wrap-around payload bit-for-bit identical after split boundary copy");
+    }
+
+    // Restore standard 1MB buffer
+    ipc.initializeSharedMemory(micag::MICAIPC_RING_BUFFER_SIZE);
+    std::cout << "[TEST] Suite 2: MicaIPC Boundary Wrap-Around PASSED (100 wrap iterations verified).\n";
+}
+
+void Test_Tpm20_Hardware_Attestation_And_Fallback() {
+    std::cout << "[TEST] Running Suite 3: Hardware TPM 2.0 Attestation, TCG Big-Endian & Fallback...\n";
 
     auto& engine = micag::IntegrityEngine::instance();
     TEST_ASSERT(engine.isEnabled(), "IntegrityEngine is enabled by default");
@@ -66,21 +97,53 @@ void Test_Tpm20_Hardware_Attestation_Quote() {
     uint8_t testNonce[32];
     for (size_t i = 0; i < 32; ++i) testNonce[i] = static_cast<uint8_t>(0x55 ^ i);
 
+    // 1. Hardware present path
     micag::TpmAttestationQuote quote = engine.generateTpmQuote(testNonce);
     TEST_ASSERT(quote.hardwarePresent, "TPM 2.0 hardware is present");
     TEST_ASSERT(quote.pcrMask == 0x00000015, "PCR mask covers PCR 0, 2, 4 (Firmware & Secure Boot)");
     TEST_ASSERT(quote.tpmsAttestBytes.size() >= 148, "TPMS_ATTEST binary length matches TCG standard");
+
+    // Verify Big-Endian TCG Magic & Tag
     TEST_ASSERT(quote.tpmsAttestBytes[0] == 0xFF && quote.tpmsAttestBytes[1] == 'T' &&
                 quote.tpmsAttestBytes[2] == 'C' && quote.tpmsAttestBytes[3] == 'G',
-                "TPMS_ATTEST begins with TPM_GENERATED_VALUE (\\xffTCG)");
+                "TPMS_ATTEST begins with big-endian TPM_GENERATED_VALUE (\\xffTCG)");
+    TEST_ASSERT(quote.tpmsAttestBytes[4] == 0x80 && quote.tpmsAttestBytes[5] == 0x18,
+                "TPMS_ATTEST tag matches big-endian TPM_ST_ATTEST_QUOTE (0x8018)");
+
     TEST_ASSERT(!quote.signatureBytes.empty(), "Hardware ECDSA P-256 signature generated");
     TEST_ASSERT(quote.quoteTimeMs < 10.0, "Quote execution time within hardware budget (<10ms)");
 
-    std::cout << "[TEST] Suite 2: Hardware TPM 2.0 Attestation & Quote Generation PASSED.\n";
+    // 2. Hardware absent / disabled fallback path
+    engine.setHardwareTpmEnabled(false);
+    micag::TpmAttestationQuote noTpmQuote = engine.generateTpmQuote(testNonce);
+    TEST_ASSERT(!noTpmQuote.hardwarePresent, "generateTpmQuote cleanly handles disabled TPM without hanging");
+    TEST_ASSERT(noTpmQuote.tpmManufacturer == "NONE", "Non-TPM manufacturer reports NONE");
+
+    // Test requestIntegrityToken with software fallback allowed
+    engine.setSoftwareFallbackAllowed(true);
+    micag::PlayIntegrityTokenResult fallbackRes = engine.requestIntegrityToken("org.videolan.vlc", "dummy_nonce");
+    TEST_ASSERT(fallbackRes.success, "Software fallback succeeds without crashing");
+    TEST_ASSERT(!fallbackRes.isHardwareAttested, "Fallback token flagged as not hardware attested");
+    TEST_ASSERT(fallbackRes.statusCode == micag::IntegrityStatusCode::TpmHardwareUnavailable, "Status code indicates TpmHardwareUnavailable");
+    TEST_ASSERT(fallbackRes.deviceRecognitionVerdicts.size() == 1, "Fallback verdict contains only basic integrity");
+    TEST_ASSERT(fallbackRes.deviceRecognitionVerdicts[0] == "MEETS_BASIC_INTEGRITY", "Fallback verdict is MEETS_BASIC_INTEGRITY");
+    TEST_ASSERT(fallbackRes.appLicensingVerdict == "UNLICENSED", "Fallback licensing verdict is UNLICENSED");
+
+    // Test requestIntegrityToken with software fallback disallowed (strict mode)
+    engine.setSoftwareFallbackAllowed(false);
+    micag::PlayIntegrityTokenResult strictRes = engine.requestIntegrityToken("org.videolan.vlc", "dummy_nonce");
+    TEST_ASSERT(!strictRes.success, "Strict mode rejects request when TPM is unavailable");
+    TEST_ASSERT(strictRes.aidlErrorCode == -2, "Strict mode returns clean AIDL error code");
+
+    // Restore state
+    engine.setHardwareTpmEnabled(true);
+    engine.setSoftwareFallbackAllowed(true);
+
+    std::cout << "[TEST] Suite 3: Hardware TPM 2.0 Attestation & Fallback PASSED.\n";
 }
 
 void Test_Play_Integrity_Token_Synthesis() {
-    std::cout << "[TEST] Running Suite 3: Play Integrity Token Synthesis & RFC 7519 JWT...\n";
+    std::cout << "[TEST] Running Suite 4: Play Integrity Token Synthesis & RFC 7519 JWT...\n";
 
     auto& engine = micag::IntegrityEngine::instance();
     const std::string pkg = "org.videolan.vlc";
@@ -88,6 +151,8 @@ void Test_Play_Integrity_Token_Synthesis() {
 
     micag::PlayIntegrityTokenResult res = engine.requestIntegrityToken(pkg, nonce, 987654321LL);
     TEST_ASSERT(res.success, "requestIntegrityToken succeeded");
+    TEST_ASSERT(res.isHardwareAttested, "Token is hardware attested via host TPM");
+    TEST_ASSERT(res.statusCode == micag::IntegrityStatusCode::Success, "Status code is Success");
     TEST_ASSERT(!res.tokenJwe.empty(), "Synthesized JWT token is non-empty");
     TEST_ASSERT(res.packageName == pkg, "Result package name matches");
 
@@ -111,11 +176,11 @@ void Test_Play_Integrity_Token_Synthesis() {
     TEST_ASSERT(engine.totalRequests() >= 1, "Recorded total requests");
     TEST_ASSERT(engine.successfulAttestations() >= 1, "Recorded successful attestations");
 
-    std::cout << "[TEST] Suite 3: Play Integrity Token Synthesis & RFC 7519 JWT PASSED.\n";
+    std::cout << "[TEST] Suite 4: Play Integrity Token Synthesis & RFC 7519 JWT PASSED.\n";
 }
 
 void Test_Fused_Location_And_Biometrics() {
-    std::cout << "[TEST] Running Suite 4: Fused Location & Windows Hello Biometrics...\n";
+    std::cout << "[TEST] Running Suite 5: Fused Location & Windows Hello Biometrics...\n";
 
     // 1. Fused Location
     auto& locSvc = micag::LocationService::instance();
@@ -151,7 +216,7 @@ void Test_Fused_Location_And_Biometrics() {
     TEST_ASSERT(!history.empty(), "Notification history recorded event");
     TEST_ASSERT(history.back().appName == "NewPipe", "Notification appName matches");
 
-    std::cout << "[TEST] Suite 4: Fused Location & Windows Hello Biometrics PASSED.\n";
+    std::cout << "[TEST] Suite 5: Fused Location & Windows Hello Biometrics PASSED.\n";
 }
 
 int main() {
@@ -161,12 +226,13 @@ int main() {
     std::cout << "===============================================================================\n\n";
 
     Test_MicaIPC_Protocol_And_ZeroCopy_Ring();
-    Test_Tpm20_Hardware_Attestation_Quote();
+    Test_MicaIPC_Boundary_WrapAround();
+    Test_Tpm20_Hardware_Attestation_And_Fallback();
     Test_Play_Integrity_Token_Synthesis();
     Test_Fused_Location_And_Biometrics();
 
     std::cout << "\n===============================================================================\n";
-    std::cout << "ALL 4 MICAG SUBSYSTEM VERIFICATION SUITES PASSED (100% SUCCESS)\n";
+    std::cout << "ALL 5 MICAG SUBSYSTEM VERIFICATION SUITES PASSED (100% SUCCESS)\n";
     std::cout << "===============================================================================\n";
     return 0;
 }

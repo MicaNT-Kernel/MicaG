@@ -3,7 +3,13 @@
 // (include/micag/biometrics.hpp)
 //
 // Biometric Authentication Bridge (Clean-Room IBiometricService)
+//
+// Organization: Barrer Software | Ecosystem: MicaNT-Kernel (GitHub)
+// Standard: ISO C++23 | Zero Dependencies | Clean-Room Provenance
 // ============================================================================
+
+#ifndef MICAG_BIOMETRICS_HPP
+#define MICAG_BIOMETRICS_HPP
 
 #pragma once
 
@@ -30,3 +36,5 @@ public:
 };
 
 } // namespace micag
+
+#endif // MICAG_BIOMETRICS_HPP

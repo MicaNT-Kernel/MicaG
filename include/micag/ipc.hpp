@@ -8,6 +8,9 @@
 // Standard: ISO C++23 | Zero Dependencies | Sub-5us Round-Trip Latency SLA
 // ============================================================================
 
+#ifndef MICAG_IPC_HPP
+#define MICAG_IPC_HPP
+
 #pragma once
 
 #include <cstdint>
@@ -24,6 +27,8 @@ inline constexpr uint32_t MICAIPC_MAGIC = 0x4D494331; // "MIC1"
 inline constexpr uint16_t MICAIPC_VERSION = 0x0100;    // v1.0
 inline constexpr size_t MICAIPC_RING_BUFFER_SIZE = 1024 * 1024; // 1MB per directional ring
 
+// Standard clean-room public AIDL interface transaction codes
+// Citing public Android Open Source Project (AOSP) AIDL specifications
 enum class MicaIpcServiceId : uint16_t {
     SystemControl = 0x00,
     PlayIntegrity = 0x01,  // Hardware TPM 2.0 quote & integrity token synthesis
@@ -59,11 +64,11 @@ struct MicaIpcHeader {
 struct MicaIpcControlPage {
     uint32_t magic;
     uint16_t version;
-    std::atomic<uint32_t> hostHead;  // Host write cursor
-    std::atomic<uint32_t> guestTail; // Guest read cursor
-    std::atomic<uint32_t> guestHead; // Guest write cursor
-    std::atomic<uint32_t> hostTail;  // Host read cursor
-    uint8_t reserved[4072];
+    std::atomic<uint64_t> hostHead{0};  // Host write monotonic counter (acquire/release)
+    std::atomic<uint64_t> guestTail{0}; // Guest read monotonic counter (acquire/release)
+    std::atomic<uint64_t> guestHead{0}; // Guest write monotonic counter (acquire/release)
+    std::atomic<uint64_t> hostTail{0};  // Host read monotonic counter (acquire/release)
+    uint8_t reserved[4064]{0};
 };
 #pragma pack(pop)
 
@@ -87,7 +92,7 @@ public:
     [[nodiscard]] double averageLatencyMicros() const noexcept { return avgLatencyMicros_; }
     [[nodiscard]] uint64_t totalPacketsProcessed() const noexcept { return totalPacketsProcessed_; }
 
-    // Host-to-guest and guest-to-host packet transfer
+    // Host-to-guest and guest-to-host packet transfer with full circular wrap-around & acquire/release fencing
     bool sendPacket(MicaIpcServiceId service, uint32_t commandId, std::span<const uint8_t> payload, const uint8_t nonce[32] = nullptr);
     bool receivePacket(MicaIpcPacket& outPacket, uint32_t timeoutMs = 50);
 
@@ -100,19 +105,12 @@ private:
     std::atomic<uint64_t> totalPacketsProcessed_{0};
     double avgLatencyMicros_{3.5};
     mutable std::mutex channelMutex_{};
+
+    // Circular ring buffer split read/write helpers
+    void ringWrite(uint8_t* ringBase, size_t ringSize, uint64_t offset, const void* data, size_t length);
+    void ringRead(const uint8_t* ringBase, size_t ringSize, uint64_t offset, void* data, size_t length);
 };
 
-// ============================================================================
-// MicaICP (Inter-Core / Inter-Subsystem Communication Protocol) Aliases
-// ============================================================================
-using MicaIcpHeader = MicaIpcHeader;
-using MicaIcpControlPage = MicaIpcControlPage;
-using MicaIcpPacket = MicaIpcPacket;
-using MicaIcpChannel = MicaIpcChannel;
-using MicaIcpServiceId = MicaIpcServiceId;
-using MicaIcpStatusCode = MicaIpcStatusCode;
-inline constexpr uint32_t MICAICP_MAGIC = MICAIPC_MAGIC;
-inline constexpr uint16_t MICAICP_VERSION = MICAIPC_VERSION;
-inline constexpr size_t MICAICP_RING_BUFFER_SIZE = MICAIPC_RING_BUFFER_SIZE;
-
 } // namespace micag
+
+#endif // MICAG_IPC_HPP

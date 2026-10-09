@@ -8,6 +8,9 @@
 // Standard: ISO C++23 | Zero Proprietary Google Binaries | Genuine TPM Silicon
 // ============================================================================
 
+#ifndef MICAG_INTEGRITY_HPP
+#define MICAG_INTEGRITY_HPP
+
 #pragma once
 
 #include <string>
@@ -18,6 +21,15 @@
 #include <mutex>
 
 namespace micag {
+
+// Clean-room status codes corresponding to public AIDL service declarations
+enum class IntegrityStatusCode : int32_t {
+    Success                 = 0,
+    CannotBindToService     = -1,
+    TpmHardwareUnavailable  = -2,
+    NonceRejected           = -3,
+    TransientError          = -4
+};
 
 struct TpmAttestationQuote {
     bool hardwarePresent{false};
@@ -40,6 +52,9 @@ enum class PlayIntegrityVerdict {
 
 struct PlayIntegrityTokenResult {
     bool success{false};
+    IntegrityStatusCode statusCode{IntegrityStatusCode::Success};
+    int32_t aidlErrorCode{0};
+    bool isHardwareAttested{false};
     std::string tokenJwe; // Encrypted / signed compact JWT (RFC 7519)
     std::string packageName;
     std::string appCertificateSha256;
@@ -62,6 +77,10 @@ public:
     [[nodiscard]] bool isHardwareTpmEnabled() const noexcept { return hardwareTpmEnabled_; }
     void setHardwareTpmEnabled(bool enabled) { hardwareTpmEnabled_ = enabled; }
 
+    [[nodiscard]] bool isSoftwareFallbackAllowed() const noexcept { return allowSoftwareFallback_; }
+    void setSoftwareFallbackAllowed(bool allow) { allowSoftwareFallback_ = allow; }
+
+    // Core Play Integrity request with graceful fallback on non-TPM hardware
     [[nodiscard]] PlayIntegrityTokenResult requestIntegrityToken(
         const std::string& packageName,
         const std::string& nonceHex,
@@ -76,6 +95,7 @@ public:
 private:
     bool isEnabled_{true};
     bool hardwareTpmEnabled_{true};
+    bool allowSoftwareFallback_{true};
     std::string tpmManufacturer_{"Intel PTT (TPM 2.0)"};
     std::atomic<size_t> totalRequests_{0};
     std::atomic<size_t> successfulAttestations_{0};
@@ -85,3 +105,5 @@ private:
 };
 
 } // namespace micag
+
+#endif // MICAG_INTEGRITY_HPP

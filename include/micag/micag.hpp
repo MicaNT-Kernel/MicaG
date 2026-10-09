@@ -8,6 +8,9 @@
 // Standard: ISO C++23 | Zero Proprietary Binaries | Sub-5us Hypervisor SLA
 // ============================================================================
 
+#ifndef MICAG_MICAG_HPP
+#define MICAG_MICAG_HPP
+
 #pragma once
 
 #include "ipc.hpp"
@@ -56,3 +59,5 @@ public:
 };
 
 } // namespace micag
+
+#endif // MICAG_MICAG_HPP
