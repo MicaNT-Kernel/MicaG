@@ -1,0 +1,16 @@
+build/
+bin/
+lib/
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+.vs/
+.vscode/
+*.user
+CMakeSettings.json
+.DS_Store
+Thumbs.db

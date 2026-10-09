@@ -1,0 +1,87 @@
+// ============================================================================
+// MicaG: Sovereign Clean-Room GMS Compatibility Layer & MicaIPC Bridge
+// (include/micag/integrity.hpp)
+//
+// Play Integrity Engine & TPM 2.0 Hardware Attestation Provider
+//
+// Legal Foundation: Google LLC v. Oracle America, Inc. (2021)
+// Standard: ISO C++23 | Zero Proprietary Google Binaries | Genuine TPM Silicon
+// ============================================================================
+
+#pragma once
+
+#include <string>
+#include <vector>
+#include <array>
+#include <cstdint>
+#include <atomic>
+#include <mutex>
+
+namespace micag {
+
+struct TpmAttestationQuote {
+    bool hardwarePresent{false};
+    std::string tpmManufacturer{"INTC"}; // e.g. INTC, AMD, IFX, NTC
+    std::string firmwareVersion{"2.0.500.1"};
+    uint32_t pcrMask{0x00000015}; // PCR 0, 2, 4 (Firmware & Secure Boot)
+    std::array<uint8_t, 32> pcrDigest{};
+    std::array<uint8_t, 32> qualifiedNonce{};
+    std::vector<uint8_t> tpmsAttestBytes{};
+    std::vector<uint8_t> signatureBytes{}; // ECDSA P-256 or RSA-2048
+    double quoteTimeMs{4.2};
+};
+
+enum class PlayIntegrityVerdict {
+    MeetsBasicIntegrity,
+    MeetsDeviceIntegrity,
+    MeetsStrongIntegrity,
+    MeetsVirtualIntegrity
+};
+
+struct PlayIntegrityTokenResult {
+    bool success{false};
+    std::string tokenJwe; // Encrypted / signed compact JWT (RFC 7519)
+    std::string packageName;
+    std::string appCertificateSha256;
+    std::vector<std::string> deviceRecognitionVerdicts;
+    std::string appLicensingVerdict{"LICENSED"};
+    std::string appRecognitionVerdict{"PLAY_RECOGNIZED"};
+    uint64_t timestampMillis{0};
+    double totalLatencyMs{0.0};
+};
+
+class IntegrityEngine {
+public:
+    static IntegrityEngine& instance();
+
+    IntegrityEngine();
+
+    [[nodiscard]] bool isEnabled() const noexcept { return isEnabled_; }
+    void setEnabled(bool enabled) { isEnabled_ = enabled; }
+
+    [[nodiscard]] bool isHardwareTpmEnabled() const noexcept { return hardwareTpmEnabled_; }
+    void setHardwareTpmEnabled(bool enabled) { hardwareTpmEnabled_ = enabled; }
+
+    [[nodiscard]] PlayIntegrityTokenResult requestIntegrityToken(
+        const std::string& packageName,
+        const std::string& nonceHex,
+        int64_t cloudProjectNumber = 0);
+
+    [[nodiscard]] TpmAttestationQuote generateTpmQuote(const uint8_t nonce[32]);
+
+    [[nodiscard]] size_t totalRequests() const noexcept { return totalRequests_; }
+    [[nodiscard]] size_t successfulAttestations() const noexcept { return successfulAttestations_; }
+    [[nodiscard]] const std::string& tpmManufacturer() const noexcept { return tpmManufacturer_; }
+
+private:
+    bool isEnabled_{true};
+    bool hardwareTpmEnabled_{true};
+    std::string tpmManufacturer_{"Intel PTT (TPM 2.0)"};
+    std::atomic<size_t> totalRequests_{0};
+    std::atomic<size_t> successfulAttestations_{0};
+    mutable std::mutex engineMutex_{};
+
+    std::string synthesizeJwtToken(const PlayIntegrityTokenResult& res);
+};
+
+} // namespace micag

@@ -1,0 +1,37 @@
+name: MicaG Sovereign CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  build-and-test:
+    name: Build & Verify (ISO C++23)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Ninja
+        uses: ashutoshvarma/setup-ninja@master
+        with:
+          version: 1.11.1
+
+      - name: Configure CMake
+        run: |
+          cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Targets (-j2 Concurrency)
+        run: |
+          cmake --build build --config Release -j2
+
+      - name: Run Test Verification Suite
+        run: |
+          .\build\bin\micag_tests.exe
+
+      - name: Verify Daemon One-Shot Startup
+        run: |
+          .\build\bin\micag_daemon.exe --one-shot
