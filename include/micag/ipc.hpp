@@ -102,4 +102,17 @@ private:
     mutable std::mutex channelMutex_{};
 };
 
+// ============================================================================
+// MicaICP (Inter-Core / Inter-Subsystem Communication Protocol) Aliases
+// ============================================================================
+using MicaIcpHeader = MicaIpcHeader;
+using MicaIcpControlPage = MicaIpcControlPage;
+using MicaIcpPacket = MicaIpcPacket;
+using MicaIcpChannel = MicaIpcChannel;
+using MicaIcpServiceId = MicaIpcServiceId;
+using MicaIcpStatusCode = MicaIpcStatusCode;
+inline constexpr uint32_t MICAICP_MAGIC = MICAIPC_MAGIC;
+inline constexpr uint16_t MICAICP_VERSION = MICAIPC_VERSION;
+inline constexpr size_t MICAICP_RING_BUFFER_SIZE = MICAIPC_RING_BUFFER_SIZE;
+
 } // namespace micag

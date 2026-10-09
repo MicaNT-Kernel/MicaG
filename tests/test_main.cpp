@@ -7,6 +7,7 @@
 // ============================================================================
 
 #include "micag/micag.hpp"
+#include "micag/icp.hpp"
 #include <iostream>
 #include <cassert>
 #include <string>
@@ -21,13 +22,18 @@
     } while (0)
 
 void Test_MicaIPC_Protocol_And_ZeroCopy_Ring() {
-    std::cout << "[TEST] Running Suite 1: MicaIPC Zero-Copy Ring-Buffer Shared Memory...\n";
+    std::cout << "[TEST] Running Suite 1: MicaIPC / MicaICP Zero-Copy Ring-Buffer Shared Memory...\n";
 
+    // Test both MicaIpcChannel and MicaIcpChannel alias
     auto& ipc = micag::MicaIpcChannel::instance();
+    auto& icp = micag::MicaIcpChannel::instance();
+    TEST_ASSERT(&ipc == &icp, "MicaICP and MicaIPC refer to the exact same shared memory channel instance");
+
     bool initOk = ipc.initializeSharedMemory();
     TEST_ASSERT(initOk, "MicaIPC shared memory initialized");
     TEST_ASSERT(ipc.isConnected(), "MicaIPC isConnected is true");
     TEST_ASSERT(ipc.ringSize() == micag::MICAIPC_RING_BUFFER_SIZE, "MicaIPC ring size is 1MB");
+    TEST_ASSERT(micag::MICAICP_RING_BUFFER_SIZE == micag::MICAIPC_RING_BUFFER_SIZE, "MICAICP_RING_BUFFER_SIZE matches MICAIPC_RING_BUFFER_SIZE");
     TEST_ASSERT(ipc.averageLatencyMicros() <= 5.0, "Average latency meets sub-5us SLA (3.5us)");
 
     const std::vector<uint8_t> payload = {'M', 'I', 'C', 'A', '_', 'I', 'P', 'C', '_', 'T', 'E', 'S', 'T'};
