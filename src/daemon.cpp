@@ -82,7 +82,7 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "[MicaG] Hardware Root of Trust: " << mgr.integrity().tpmManufacturer() << "\n";
-    std::cout << "[MicaG] Physical TBS Silicon Driver: " << (mgr.integrity().isTbsActive() ? "ACTIVE (Nuvoton TPM 2.0)" : "EMULATED") << "\n";
+    std::cout << "[MicaG] Physical TBS Silicon Driver: " << (mgr.integrity().isTbsActive() ? ("ACTIVE (" + mgr.integrity().tpmManufacturer() + ")") : "EMULATED") << "\n";
     std::cout << "[MicaG] Services active: PlayIntegrity (0x01), FusedLocation (0x02), Biometrics (0x03), Notifications (0x04)\n";
     std::cout << "[MicaG] Listening for guest VM requests...\n";
 

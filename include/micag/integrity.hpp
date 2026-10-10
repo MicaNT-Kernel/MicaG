@@ -59,7 +59,7 @@ struct PlayIntegrityTokenResult {
     std::string packageName;
     std::string appCertificateSha256;
     std::vector<std::string> deviceRecognitionVerdicts;
-    std::string appLicensingVerdict{"LICENSED"};
+    std::string appLicensingVerdict{"UNLICENSED"};
     std::string appRecognitionVerdict{"PLAY_RECOGNIZED"};
     uint64_t timestampMillis{0};
     double totalLatencyMs{0.0};
@@ -79,6 +79,9 @@ public:
 
     [[nodiscard]] bool isSoftwareFallbackAllowed() const noexcept { return allowSoftwareFallback_; }
     void setSoftwareFallbackAllowed(bool allow) { allowSoftwareFallback_ = allow; }
+
+    [[nodiscard]] const std::string& developerLicensingVerdict() const noexcept { return defaultLicensingVerdict_; }
+    void setDeveloperLicensingVerdict(std::string verdict) { defaultLicensingVerdict_ = std::move(verdict); }
 
     // Core Play Integrity request with graceful fallback on non-TPM hardware
     [[nodiscard]] PlayIntegrityTokenResult requestIntegrityToken(
@@ -101,6 +104,7 @@ private:
     bool hardwareTpmEnabled_{true};
     bool allowSoftwareFallback_{true};
     bool tbsActive_{false};
+    std::string defaultLicensingVerdict_{"UNLICENSED"};
     std::string tpmManufacturer_{"Intel PTT (TPM 2.0)"};
     std::string tpmFirmwareVersion_{"1.3.1.0"};
     std::atomic<size_t> totalRequests_{0};

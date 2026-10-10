@@ -23,3 +23,13 @@ MicaG does not spoof, forge, or distribute unauthorized hardware credentials or 
 *Google Play is a trademark of Google LLC.*  
 
 Barrer Software, MicaNT, and the MicaG project are completely independent software engineering efforts and are neither affiliated with, authorized by, sponsored by, nor certified by Google LLC.
+
+### 5. Local Developer Interoperability & Non-Circumvention (17 U.S.C. § 1201 DMCA)
+MicaG is engineered strictly as a local compatibility and developer testing environment. It is not designed, produced, or marketed for the purpose of circumventing technological measures controlling access to copyrighted works or licensing enforcement systems under 17 U.S.C. § 1201:
+* The `IntegrityEngine` defaults all application licensing verdicts to `UNLICENSED`. It does not spoof valid commercial licenses or bypass payment validation mechanisms.
+* Application certificate digests are derived cleanly from caller package identities and contain no extracted proprietary hashes or fingerprint databases.
+* Any simulated verdicts exist solely to facilitate developer unit testing and client-side AIDL interface contract verification.
+
+### 6. Cloud Verification Scope & Attestation Boundaries
+Google Play Integrity operates on a server-to-server verification architecture where client tokens are forwarded to application backends and validated against Google's cloud APIs. MicaG satisfies client-side AIDL contract completion within the local virtualized environment. MicaG does not claim, attempt, or purport to forge Google's cloud private cryptographic signature authorities (`playintegrity.googleapis.com`). Production validation of third-party cloud-enforced integrity requires standard cloud federation or Google-certified hardware.
+

@@ -125,7 +125,7 @@ bool AidlParcel::readString(std::string& str) {
         str.clear();
         return true;
     }
-    if (readPos_ + static_cast<size_t>(len) > buffer_.size()) return false;
+    if (readPos_ + static_cast<size_t>(len) + 1 > buffer_.size()) return false;
     str.assign(reinterpret_cast<const char*>(buffer_.data() + readPos_), static_cast<size_t>(len));
     readPos_ += static_cast<size_t>(len) + 1; // skip null terminator
     alignRead(4);

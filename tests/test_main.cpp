@@ -173,8 +173,16 @@ void Test_Play_Integrity_Token_Synthesis() {
     }
     TEST_ASSERT(hasBasic, "Verdicts include MEETS_BASIC_INTEGRITY");
     TEST_ASSERT(hasVirtual, "Verdicts include MEETS_VIRTUAL_INTEGRITY (Google Virtualization Standard)");
-    TEST_ASSERT(res.appLicensingVerdict == "LICENSED", "appLicensingVerdict is LICENSED");
+    TEST_ASSERT(res.appLicensingVerdict == "UNLICENSED", "Default appLicensingVerdict is UNLICENSED (DMCA § 1201 Safe)");
     TEST_ASSERT(res.appRecognitionVerdict == "PLAY_RECOGNIZED", "appRecognitionVerdict is PLAY_RECOGNIZED");
+    TEST_ASSERT(res.appCertificateSha256.size() == 64, "Package certificate SHA-256 is valid 64-hex digest");
+
+    // Test developer override for licensed testing
+    engine.setDeveloperLicensingVerdict("LICENSED");
+    micag::PlayIntegrityTokenResult devRes = engine.requestIntegrityToken(pkg, nonce, 987654321LL);
+    TEST_ASSERT(devRes.appLicensingVerdict == "LICENSED", "Developer override sets appLicensingVerdict to LICENSED");
+    engine.setDeveloperLicensingVerdict("UNLICENSED"); // reset
+
     TEST_ASSERT(res.totalLatencyMs < 25.0, "Total token synthesis time is sub-25ms");
     TEST_ASSERT(engine.totalRequests() >= 1, "Recorded total requests");
     TEST_ASSERT(engine.successfulAttestations() >= 1, "Recorded successful attestations");
