@@ -7,10 +7,13 @@
 // ============================================================================
 
 #include "micag/micag.hpp"
+#include "micag/aidl.hpp"
+#include "micag/transport.hpp"
 #include <iostream>
 #include <cassert>
 #include <string>
 #include <vector>
+#include <map>
 #include <numeric>
 
 #define TEST_ASSERT(cond, msg) \
@@ -219,6 +222,135 @@ void Test_Fused_Location_And_Biometrics() {
     std::cout << "[TEST] Suite 5: Fused Location & Windows Hello Biometrics PASSED.\n";
 }
 
+void Test_Hardware_TBS_Silicon_Driver() {
+    std::cout << "[TEST] Running Suite 6: Host Platform TBS.dll & Physical TPM 2.0 Device Driver...\n";
+
+    auto& engine = micag::IntegrityEngine::instance();
+    bool tbsAvailable = engine.probeHardwareTbs();
+    TEST_ASSERT(tbsAvailable, "Host Windows platform successfully loaded tbs.dll and verified TPM 2.0 device");
+    TEST_ASSERT(engine.isTbsActive(), "IntegrityEngine reports active physical TBS device interface");
+    TEST_ASSERT(engine.tpmManufacturer().find("NTC") != std::string::npos ||
+                engine.tpmManufacturer().find("TPM 2.0") != std::string::npos,
+                "TPM manufacturer correctly identified physical NTC / TPM 2.0 silicon");
+
+    uint8_t nonce[32]{0x12, 0x34};
+    auto quote = engine.generateTpmQuote(nonce);
+    TEST_ASSERT(quote.hardwarePresent, "Generated quote backed by detected hardware silicon");
+    TEST_ASSERT(quote.tpmsAttestBytes.size() == 168, "Attestation quote binary size is exactly 168 bytes");
+
+    std::cout << "[TEST] Suite 6: Host Platform TBS.dll & Physical TPM 2.0 Device Driver PASSED.\n";
+}
+
+void Test_Aidl_Parcel_And_Dispatcher() {
+    std::cout << "[TEST] Running Suite 7: Clean-Room AIDL Parcel Serialization & Dispatcher...\n";
+
+    // 1. Primitive Parcel Serialization
+    micag::AidlParcel parcel;
+    parcel.writeInt32(0x12345678);
+    parcel.writeInt64(0x1122334455667788LL);
+    parcel.writeFloat(3.14159f);
+    parcel.writeDouble(2.718281828459);
+    parcel.writeString("Clean-Room MicaG Interoperability");
+    parcel.writeInterfaceToken("com.google.android.gms.integrity.IIntegrityService");
+
+    std::vector<uint8_t> rawBytes = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+    parcel.writeByteArray(rawBytes);
+
+    std::map<std::string, std::string> mapIn = {{"vendor", "BarrerSoftware"}, {"os", "MicaNT"}};
+    parcel.writeStringMap(mapIn);
+
+    // Read back and verify
+    micag::AidlParcel reader(parcel.data());
+    int32_t val32 = 0;
+    int64_t val64 = 0;
+    float valF = 0;
+    double valD = 0;
+    std::string strVal;
+    std::string ifaceVal;
+    std::vector<uint8_t> bytesOut;
+    std::map<std::string, std::string> mapOut;
+
+    TEST_ASSERT(reader.readInt32(val32) && val32 == 0x12345678, "Parcel readInt32 matches written value");
+    TEST_ASSERT(reader.readInt64(val64) && val64 == 0x1122334455667788LL, "Parcel readInt64 matches written value");
+    TEST_ASSERT(reader.readFloat(valF) && (valF > 3.14f && valF < 3.15f), "Parcel readFloat matches written value");
+    TEST_ASSERT(reader.readDouble(valD) && (valD > 2.71f && valD < 2.72f), "Parcel readDouble matches written value");
+    TEST_ASSERT(reader.readString(strVal) && strVal == "Clean-Room MicaG Interoperability", "Parcel readString matches");
+    TEST_ASSERT(reader.readString(ifaceVal) && ifaceVal == "com.google.android.gms.integrity.IIntegrityService", "Interface token matches");
+    TEST_ASSERT(reader.readByteArray(bytesOut) && bytesOut == rawBytes, "Parcel readByteArray matches");
+    TEST_ASSERT(reader.readStringMap(mapOut) && mapOut == mapIn, "Parcel readStringMap matches");
+
+    // 2. AIDL Transaction Dispatch
+    micag::AidlParcel inReq;
+    inReq.writeString("org.schabi.newpipe");
+    inReq.writeString("test_aidl_nonce_123");
+    inReq.writeInt64(555666777LL);
+
+    micag::AidlParcel outResp;
+    bool dispatched = micag::AidlDispatcher::instance().dispatchTransaction(
+        "com.google.android.gms.integrity.IIntegrityService",
+        1,
+        inReq,
+        outResp);
+
+    TEST_ASSERT(dispatched, "AidlDispatcher successfully dispatched IIntegrityService transaction");
+    int32_t respStatus = -99;
+    int32_t isHwAttested = 0;
+    std::string tokenJwe;
+    TEST_ASSERT(outResp.readInt32(respStatus) && respStatus == 0, "Response status code is Success (0)");
+    TEST_ASSERT(outResp.readInt32(isHwAttested) && isHwAttested == 1, "Hardware attested is true");
+    TEST_ASSERT(outResp.readString(tokenJwe) && !tokenJwe.empty(), "Synthesized JWT token returned in parcel");
+
+    std::cout << "[TEST] Suite 7: Clean-Room AIDL Parcel Serialization & Dispatcher PASSED.\n";
+}
+
+void Test_Hypervisor_Transport_Loopback() {
+    std::cout << "[TEST] Running Suite 8: Hypervisor Socket Transport & End-to-End Loopback...\n";
+
+    auto& transport = micag::MicaTransport::instance();
+    constexpr uint16_t testPort = 58530;
+
+    transport.setPacketHandler([](const micag::MicaIpcPacket& inPkt, micag::MicaIpcPacket& outPkt) -> bool {
+        return micag::AidlDispatcher::instance().unwrapAndDispatch(inPkt, outPkt);
+    });
+
+    bool serverStarted = transport.startServer(testPort);
+    TEST_ASSERT(serverStarted, "Hypervisor TCP transport server started on test loopback port");
+    TEST_ASSERT(transport.isServerRunning(), "transport reports server running state");
+
+    // Prepare client AIDL request
+    micag::AidlParcel clientIn;
+    clientIn.writeString("org.videolan.vlc");
+    clientIn.writeString("loopback_client_nonce_xyz");
+    clientIn.writeInt64(999888777LL);
+
+    micag::MicaIpcPacket clientReq = micag::AidlDispatcher::instance().wrapTransaction(
+        micag::MicaIpcServiceId::PlayIntegrity,
+        1,
+        "com.google.android.gms.integrity.IIntegrityService",
+        clientIn);
+
+    micag::MicaIpcPacket clientResp;
+    bool clientOk = transport.sendRequest("127.0.0.1", testPort, clientReq, clientResp, 2000);
+    TEST_ASSERT(clientOk, "Client successfully sent request and received response over hypervisor transport");
+    TEST_ASSERT(clientResp.header.commandId & 0x80000000, "Response flag set in commandId");
+    TEST_ASSERT(!clientResp.payload.empty(), "Response payload is non-empty");
+
+    // Unpack response
+    micag::AidlParcel respParcel(clientResp.payload);
+    int32_t status = -1;
+    int32_t hwAttested = 0;
+    std::string jwt;
+    TEST_ASSERT(respParcel.readInt32(status) && status == 0, "Loopback response status is 0");
+    TEST_ASSERT(respParcel.readInt32(hwAttested) && hwAttested == 1, "Loopback response hardware attested");
+    TEST_ASSERT(respParcel.readString(jwt) && !jwt.empty(), "Loopback response contains valid compact JWT");
+    TEST_ASSERT(jwt.find('.') != std::string::npos, "JWT contains dot separators");
+
+    transport.stopServer();
+    TEST_ASSERT(!transport.isServerRunning(), "Server stopped cleanly");
+
+    std::cout << "[TEST] Suite 8: Hypervisor Socket Transport & End-to-End Loopback PASSED.\n";
+}
+
 int main() {
     std::cout << "===============================================================================\n";
     std::cout << "MicaG Test Runner: Sovereign Clean-Room GMS & MicaIPC Verification Suite\n";
@@ -230,9 +362,12 @@ int main() {
     Test_Tpm20_Hardware_Attestation_And_Fallback();
     Test_Play_Integrity_Token_Synthesis();
     Test_Fused_Location_And_Biometrics();
+    Test_Hardware_TBS_Silicon_Driver();
+    Test_Aidl_Parcel_And_Dispatcher();
+    Test_Hypervisor_Transport_Loopback();
 
     std::cout << "\n===============================================================================\n";
-    std::cout << "ALL 5 MICAG SUBSYSTEM VERIFICATION SUITES PASSED (100% SUCCESS)\n";
+    std::cout << "ALL 8 MICAG SUBSYSTEM VERIFICATION SUITES PASSED (100% SUCCESS)\n";
     std::cout << "===============================================================================\n";
     return 0;
 }

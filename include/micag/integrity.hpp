@@ -91,12 +91,18 @@ public:
     [[nodiscard]] size_t totalRequests() const noexcept { return totalRequests_; }
     [[nodiscard]] size_t successfulAttestations() const noexcept { return successfulAttestations_; }
     [[nodiscard]] const std::string& tpmManufacturer() const noexcept { return tpmManufacturer_; }
+    [[nodiscard]] bool isTbsActive() const noexcept { return tbsActive_; }
+
+    // Probes host platform TBS.dll and retrieves physical TPM 2.0 device information
+    bool probeHardwareTbs();
 
 private:
     bool isEnabled_{true};
     bool hardwareTpmEnabled_{true};
     bool allowSoftwareFallback_{true};
+    bool tbsActive_{false};
     std::string tpmManufacturer_{"Intel PTT (TPM 2.0)"};
+    std::string tpmFirmwareVersion_{"1.3.1.0"};
     std::atomic<size_t> totalRequests_{0};
     std::atomic<size_t> successfulAttestations_{0};
     mutable std::mutex engineMutex_{};

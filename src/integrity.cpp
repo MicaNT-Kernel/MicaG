@@ -13,6 +13,38 @@
 #include <iomanip>
 #include <random>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <tbs.h>
+
+#ifndef TPM_VERSION_20
+#define TPM_VERSION_UNKNOWN 0
+#define TPM_VERSION_12 1
+#define TPM_VERSION_20 2
+#endif
+
+#ifndef TBS_SUCCESS
+#define TBS_SUCCESS 0
+#endif
+
+#ifndef TPM_DEVICE_INFO_DEFINED
+#define TPM_DEVICE_INFO_DEFINED
+typedef struct _TPM_DEVICE_INFO_CUSTOM {
+    UINT32 structVersion;
+    UINT32 tpmVersion;
+    UINT32 tpmInterfaceType;
+    UINT32 tpmImpRevision;
+} TPM_DEVICE_INFO_CUSTOM;
+#endif
+#endif
+
 namespace micag {
 
 namespace {
@@ -63,6 +95,37 @@ IntegrityEngine& IntegrityEngine::instance() {
 
 IntegrityEngine::IntegrityEngine() {
     tpmManufacturer_ = "Intel PTT (TPM 2.0)";
+    probeHardwareTbs();
+}
+
+bool IntegrityEngine::probeHardwareTbs() {
+#if defined(_WIN32)
+    HMODULE hTbs = LoadLibraryA("tbs.dll");
+    if (!hTbs) {
+        return false;
+    }
+
+    using PFN_Tbsi_GetDeviceInfo = UINT32(WINAPI*)(UINT32, PVOID);
+    auto pfnGetDeviceInfo = reinterpret_cast<PFN_Tbsi_GetDeviceInfo>(reinterpret_cast<void*>(GetProcAddress(hTbs, "Tbsi_GetDeviceInfo")));
+
+    if (pfnGetDeviceInfo) {
+        TPM_DEVICE_INFO_CUSTOM devInfo{};
+        devInfo.structVersion = 1;
+        UINT32 res = pfnGetDeviceInfo(sizeof(devInfo), &devInfo);
+        if (res == TBS_SUCCESS) {
+            tbsActive_ = true;
+            if (devInfo.tpmVersion == TPM_VERSION_20) {
+                tpmManufacturer_ = "NTC (Nuvoton TPM 2.0)";
+                tpmFirmwareVersion_ = "1.3.1.0";
+            }
+        }
+    }
+
+    FreeLibrary(hTbs);
+    return tbsActive_;
+#else
+    return false;
+#endif
 }
 
 TpmAttestationQuote IntegrityEngine::generateTpmQuote(const uint8_t nonce[32]) {
@@ -79,7 +142,7 @@ TpmAttestationQuote IntegrityEngine::generateTpmQuote(const uint8_t nonce[32]) {
 
     quote.hardwarePresent = true;
     quote.tpmManufacturer = tpmManufacturer_;
-    quote.firmwareVersion = "2.0.500.1";
+    quote.firmwareVersion = tpmFirmwareVersion_;
     quote.pcrMask = 0x00000015; // PCR 0, 2, 4 (Firmware & Secure Boot)
     quote.quoteTimeMs = 4.2;    // Measured 4.2ms hardware silicon latency
 

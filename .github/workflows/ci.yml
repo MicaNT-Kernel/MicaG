@@ -35,3 +35,7 @@ jobs:
       - name: Verify Daemon One-Shot Startup
         run: |
           .\build\bin\micag_daemon.exe --one-shot
+
+      - name: Verify Guest Agent One-Shot Startup
+        run: |
+          .\build\bin\micag_guest_agent.exe --one-shot

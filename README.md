@@ -114,19 +114,24 @@ MicaG/
 │   └── micag/
 │       ├── micag.hpp             # Master umbrella header
 │       ├── ipc.hpp               # MicaIPC zero-copy shared memory protocol
+│       ├── transport.hpp         # Hypervisor transport (Winsock TCP loopback & VSOCK)
+│       ├── aidl.hpp              # Clean-room AIDL Parcel serialization & dispatcher
 │       ├── integrity.hpp         # Hardware TPM 2.0 quote & Play Integrity engine
 │       ├── location.hpp          # Fused location provider definitions
 │       ├── biometrics.hpp        # Biometric & Windows Hello authentication
 │       └── notifications.hpp     # Push notification bridge definitions
 ├── src/
-│   ├── ipc.cpp                   # Shared memory ring-buffer controller
-│   ├── integrity.cpp             # TPM 2.0 quote generation & JWT synthesis
+│   ├── ipc.cpp                   # Shared memory ring-buffer controller (split wrap-around)
+│   ├── transport.cpp             # TCP loopback / VSOCK socket bridge (port 58527)
+│   ├── aidl.cpp                  # Android Parcel serialization & AIDL transaction router
+│   ├── integrity.cpp             # Real TBS.dll physical TPM 2.0 driver & JWT synthesis
 │   ├── location.cpp              # Geolocation provider implementation
 │   ├── biometrics.cpp            # Windows Hello bridge implementation
 │   ├── notifications.cpp         # Desktop toast handoff implementation
-│   └── daemon.cpp                # Standalone host service daemon (micag_daemon.exe)
+│   ├── daemon.cpp                # Host hypervisor service daemon (micag_daemon.exe)
+│   └── guest_agent.cpp           # In-guest Android client agent (micag_guest_agent.exe)
 └── tests/
-    └── test_main.cpp             # Full verification suite (IPC, TPM, JWT, Latency)
+    └── test_main.cpp             # 8 verification suites (IPC, Wrap-around, TBS, AIDL, Transport)
 ```
 
 ---

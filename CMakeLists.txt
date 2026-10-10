@@ -26,16 +26,26 @@ set(MICAG_SOURCES
     src/location.cpp
     src/biometrics.cpp
     src/notifications.cpp
+    src/transport.cpp
+    src/aidl.cpp
 )
 
 add_library(micag STATIC ${MICAG_SOURCES})
 target_include_directories(micag PUBLIC include)
 
+if (WIN32)
+    target_link_libraries(micag PUBLIC ws2_32)
+endif()
+
 # 2. MicaG Host Daemon Executable
 add_executable(micag_daemon src/daemon.cpp)
 target_link_libraries(micag_daemon PRIVATE micag)
 
-# 3. Verification Test Suite Executable
+# 3. MicaG In-Guest Android Subsystem Client Agent
+add_executable(micag_guest_agent src/guest_agent.cpp)
+target_link_libraries(micag_guest_agent PRIVATE micag)
+
+# 4. Verification Test Suite Executable
 add_executable(micag_tests tests/test_main.cpp)
 target_link_libraries(micag_tests PRIVATE micag)
 
