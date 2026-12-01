@@ -7,7 +7,8 @@
 // ============================================================================
 
 #include "micag/transport.hpp"
-#include <iostream>
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <chrono>
 
@@ -27,9 +28,10 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <poll.h>
 #include <unistd.h>
-#define INVALID_SOCKET -1
-#define SOCKET_ERROR -1
+#define INVALID_SOCKET (-1)
+#define SOCKET_ERROR (-1)
 using SOCKET = int;
 #endif
 
@@ -37,16 +39,39 @@ namespace micag {
 
 namespace {
 
+inline constexpr uintptr_t kInvalidSocketHandle = static_cast<uintptr_t>(~0ULL);
+inline constexpr size_t kIoChunkSize = 65536;
+inline constexpr uint32_t kServerClientIoTimeoutMs = 2000;
+
+void closeSocket(SOCKET sock) noexcept {
+    if (sock == INVALID_SOCKET) return;
+#if defined(_WIN32)
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+}
+
+void setSocketTimeouts(SOCKET sock, uint32_t timeoutMs) noexcept {
+#if defined(_WIN32)
+    DWORD tv = timeoutMs;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+    timeval tv{};
+    tv.tv_sec = static_cast<time_t>(timeoutMs / 1000);
+    tv.tv_usec = static_cast<suseconds_t>((timeoutMs % 1000) * 1000);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
 bool ensureWinsock() {
 #if defined(_WIN32)
-    static bool s_wsaInit = false;
-    if (!s_wsaInit) {
-        WSADATA wsaData;
-        int res = WSAStartup(MAKEWORD(2, 2), &wsaData);
-        if (res == 0) {
-            s_wsaInit = true;
-        }
-    }
+    static const bool s_wsaInit = []() {
+        WSADATA wsaData{};
+        return WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
+    }();
     return s_wsaInit;
 #else
     return true;
@@ -56,19 +81,46 @@ bool ensureWinsock() {
 bool readAll(SOCKET sock, uint8_t* buffer, size_t totalBytes) {
     size_t received = 0;
     while (received < totalBytes) {
-        int n = recv(sock, reinterpret_cast<char*>(buffer + received), static_cast<int>(totalBytes - received), 0);
+        const size_t chunk = std::min(totalBytes - received, kIoChunkSize);
+#if defined(_WIN32)
+        int n = recv(sock, reinterpret_cast<char*>(buffer + received), static_cast<int>(chunk), 0);
         if (n <= 0) return false;
         received += static_cast<size_t>(n);
+#else
+        ssize_t n = recv(sock, reinterpret_cast<char*>(buffer + received), chunk, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        received += static_cast<size_t>(n);
+#endif
     }
     return true;
 }
 
 bool writeAll(SOCKET sock, const uint8_t* buffer, size_t totalBytes) {
     size_t sent = 0;
+#if defined(MSG_NOSIGNAL)
+    constexpr int sendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int sendFlags = 0;
+#endif
     while (sent < totalBytes) {
-        int n = send(sock, reinterpret_cast<const char*>(buffer + sent), static_cast<int>(totalBytes - sent), 0);
+        const size_t chunk = std::min(totalBytes - sent, kIoChunkSize);
+#if defined(_WIN32)
+        int n = send(sock, reinterpret_cast<const char*>(buffer + sent), static_cast<int>(chunk), sendFlags);
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
+#else
+        ssize_t n = send(sock, reinterpret_cast<const char*>(buffer + sent), chunk, sendFlags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += static_cast<size_t>(n);
+#endif
     }
     return true;
 }
@@ -90,10 +142,11 @@ MicaTransport::~MicaTransport() {
 
 bool MicaTransport::startServer(uint16_t port) {
     std::lock_guard lock(transportMutex_);
-    if (isRunning_) return true;
+    if (isRunning_.load(std::memory_order_acquire)) return true;
 
-    ensureWinsock();
-    activePort_ = port;
+    if (!ensureWinsock()) {
+        return false;
+    }
 
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) {
@@ -109,74 +162,96 @@ bool MicaTransport::startServer(uint16_t port) {
     serverAddr.sin_port = htons(port);
 
     if (bind(sock, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
-#if defined(_WIN32)
-        closesocket(sock);
-#else
-        close(sock);
-#endif
+        closeSocket(sock);
         return false;
     }
 
     if (listen(sock, 16) == SOCKET_ERROR) {
-#if defined(_WIN32)
-        closesocket(sock);
-#else
-        close(sock);
-#endif
+        closeSocket(sock);
         return false;
     }
 
-    listenSocket_ = static_cast<uintptr_t>(sock);
-    isRunning_ = true;
+    // Resolve actual bound port (supports ephemeral port 0)
+    sockaddr_in boundAddr{};
+#if defined(_WIN32)
+    int boundLen = sizeof(boundAddr);
+#else
+    socklen_t boundLen = sizeof(boundAddr);
+#endif
+    if (getsockname(sock, reinterpret_cast<sockaddr*>(&boundAddr), &boundLen) == 0) {
+        activePort_.store(ntohs(boundAddr.sin_port), std::memory_order_release);
+    } else {
+        activePort_.store(port, std::memory_order_release);
+    }
 
-    serverThread_ = std::thread(&MicaTransport::serverLoop, this);
+    listenSocket_ = static_cast<uintptr_t>(sock);
+    isRunning_.store(true, std::memory_order_release);
+
+    serverThread_ = std::thread(&MicaTransport::serverLoop, this, listenSocket_);
     return true;
 }
 
 void MicaTransport::stopServer() {
-    if (!isRunning_) return;
-
-    isRunning_ = false;
-    SOCKET sock = static_cast<SOCKET>(listenSocket_);
-    listenSocket_ = static_cast<uintptr_t>(~0ULL);
-
-    if (sock != INVALID_SOCKET) {
-#if defined(_WIN32)
-        closesocket(sock);
-#else
-        close(sock);
-#endif
+    std::lock_guard lock(transportMutex_);
+    if (!isRunning_.exchange(false, std::memory_order_acq_rel)) {
+        return;
     }
 
+    // Join server thread BEFORE closing the listen descriptor to avoid POSIX fd-reuse races
     if (serverThread_.joinable()) {
         serverThread_.join();
     }
+
+    if (listenSocket_ != kInvalidSocketHandle) {
+        closeSocket(static_cast<SOCKET>(listenSocket_));
+        listenSocket_ = kInvalidSocketHandle;
+    }
 }
 
-void MicaTransport::serverLoop() {
-    SOCKET lSock = static_cast<SOCKET>(listenSocket_);
+void MicaTransport::serverLoop(uintptr_t listenSock) {
+    SOCKET lSock = static_cast<SOCKET>(listenSock);
 
-    while (isRunning_) {
+    while (isRunning_.load(std::memory_order_acquire)) {
+#if defined(_WIN32)
         fd_set readFds;
         FD_ZERO(&readFds);
         FD_SET(lSock, &readFds);
 
         timeval tv{};
         tv.tv_sec = 0;
-        tv.tv_usec = 100000; // 100ms timeout
+        tv.tv_usec = 25000; // 25ms poll interval
 
-        int sel = select(static_cast<int>(lSock + 1), &readFds, nullptr, nullptr, &tv);
+        int sel = select(0, &readFds, nullptr, nullptr, &tv);
         if (sel <= 0) continue;
+#else
+        pollfd pfd{};
+        pfd.fd = lSock;
+        pfd.events = POLLIN;
+        int sel = poll(&pfd, 1, 25); // 25ms poll interval, immune to FD_SETSIZE limits
+        if (sel <= 0 || (pfd.revents & POLLIN) == 0) continue;
+#endif
+
+        if (!isRunning_.load(std::memory_order_acquire)) {
+            break;
+        }
 
         sockaddr_in clientAddr{};
+#if defined(_WIN32)
         int clientLen = sizeof(clientAddr);
+#else
+        socklen_t clientLen = sizeof(clientAddr);
+#endif
         SOCKET cSock = accept(lSock, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
         if (cSock == INVALID_SOCKET) continue;
 
-        // Read incoming frame
+        setSocketTimeouts(cSock, kServerClientIoTimeoutMs);
+
+        // Read incoming frame with strict magic, version, and bounded payload size validation
         MicaIpcHeader hdr{};
         if (readAll(cSock, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr))) {
-            if (hdr.magic == MICAIPC_MAGIC) {
+            if (hdr.magic == MICAIPC_MAGIC &&
+                hdr.version == MICAIPC_VERSION &&
+                hdr.payloadSize <= MICAIPC_MAX_PAYLOAD_SIZE) {
                 MicaIpcPacket inPkt;
                 inPkt.header = hdr;
                 inPkt.payload.resize(hdr.payloadSize);
@@ -189,112 +264,100 @@ void MicaTransport::serverLoop() {
                 if (readPayloadOk) {
                     MicaIpcPacket outPkt{};
                     outPkt.header = hdr;
-                    outPkt.header.commandId |= 0x80000000; // Response flag
+                    outPkt.header.commandId |= 0x80000000u; // Response flag
 
-                    if (packetHandler_) {
-                        packetHandler_(inPkt, outPkt);
+                    PacketHandler handlerCopy;
+                    {
+                        std::lock_guard lock(handlerMutex_);
+                        handlerCopy = packetHandler_;
+                    }
+                    if (handlerCopy) {
+                        handlerCopy(inPkt, outPkt);
                     }
 
-                    outPkt.header.payloadSize = static_cast<uint32_t>(outPkt.payload.size());
-                    writeAll(cSock, reinterpret_cast<const uint8_t*>(&outPkt.header), sizeof(outPkt.header));
-                    if (!outPkt.payload.empty()) {
-                        writeAll(cSock, outPkt.payload.data(), outPkt.payload.size());
+                    if (outPkt.payload.size() <= MICAIPC_MAX_PAYLOAD_SIZE) {
+                        outPkt.header.magic = MICAIPC_MAGIC;
+                        outPkt.header.version = MICAIPC_VERSION;
+                        outPkt.header.payloadSize = static_cast<uint32_t>(outPkt.payload.size());
+                        bool writeOk = writeAll(cSock, reinterpret_cast<const uint8_t*>(&outPkt.header), sizeof(outPkt.header));
+                        if (writeOk && !outPkt.payload.empty()) {
+                            writeOk = writeAll(cSock, outPkt.payload.data(), outPkt.payload.size());
+                        }
+                        if (writeOk) {
+                            totalRequestsServiced_.fetch_add(1, std::memory_order_release);
+                        }
                     }
-
-                    totalRequestsServiced_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
 
-#if defined(_WIN32)
-        closesocket(cSock);
-#else
-        close(cSock);
-#endif
+        closeSocket(cSock);
     }
 }
 
 bool MicaTransport::sendRequest(const std::string& hostIp, uint16_t port, const MicaIpcPacket& inPkt, MicaIpcPacket& outPkt, uint32_t timeoutMs) {
-    ensureWinsock();
-
-    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == INVALID_SOCKET) return false;
-
-#if defined(_WIN32)
-    DWORD tv = timeoutMs;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-#else
-    timeval tv{};
-    tv.tv_sec = timeoutMs / 1000;
-    tv.tv_usec = (timeoutMs % 1000) * 1000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
+    if (!ensureWinsock()) return false;
+    if (inPkt.payload.size() > MICAIPC_MAX_PAYLOAD_SIZE) return false;
 
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_port = htons(port);
-    inet_pton(AF_INET, hostIp.c_str(), &serverAddr.sin_addr);
-
-    if (connect(sock, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
-#if defined(_WIN32)
-        closesocket(sock);
-#else
-        close(sock);
-#endif
+    if (inet_pton(AF_INET, hostIp.c_str(), &serverAddr.sin_addr) != 1) {
         return false;
     }
 
-    // Send Header and Payload
-    if (!writeAll(sock, reinterpret_cast<const uint8_t*>(&inPkt.header), sizeof(inPkt.header))) {
-#if defined(_WIN32)
-        closesocket(sock);
-#else
-        close(sock);
-#endif
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) return false;
+
+    setSocketTimeouts(sock, timeoutMs);
+
+    if (connect(sock, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
+        closeSocket(sock);
+        return false;
+    }
+
+    // Send Header (with payloadSize synced to payload.size()) and Payload
+    MicaIpcHeader wireHdr = inPkt.header;
+    wireHdr.payloadSize = static_cast<uint32_t>(inPkt.payload.size());
+
+    if (!writeAll(sock, reinterpret_cast<const uint8_t*>(&wireHdr), sizeof(wireHdr))) {
+        closeSocket(sock);
         return false;
     }
 
     if (!inPkt.payload.empty()) {
         if (!writeAll(sock, inPkt.payload.data(), inPkt.payload.size())) {
-#if defined(_WIN32)
-            closesocket(sock);
-#else
-            close(sock);
-#endif
+            closeSocket(sock);
             return false;
         }
     }
 
     // Read Response Header
-    if (!readAll(sock, reinterpret_cast<uint8_t*>(&outPkt.header), sizeof(outPkt.header))) {
-#if defined(_WIN32)
-        closesocket(sock);
-#else
-        close(sock);
-#endif
+    MicaIpcHeader respHdr{};
+    if (!readAll(sock, reinterpret_cast<uint8_t*>(&respHdr), sizeof(respHdr))) {
+        closeSocket(sock);
+        return false;
+    }
+
+    if (respHdr.magic != MICAIPC_MAGIC ||
+        respHdr.version != MICAIPC_VERSION ||
+        respHdr.payloadSize > MICAIPC_MAX_PAYLOAD_SIZE) {
+        closeSocket(sock);
         return false;
     }
 
     // Read Response Payload
-    outPkt.payload.resize(outPkt.header.payloadSize);
-    if (outPkt.header.payloadSize > 0) {
-        if (!readAll(sock, outPkt.payload.data(), outPkt.header.payloadSize)) {
-#if defined(_WIN32)
-            closesocket(sock);
-#else
-            close(sock);
-#endif
+    std::vector<uint8_t> respPayload(respHdr.payloadSize);
+    if (respHdr.payloadSize > 0) {
+        if (!readAll(sock, respPayload.data(), respHdr.payloadSize)) {
+            closeSocket(sock);
             return false;
         }
     }
 
-#if defined(_WIN32)
-    closesocket(sock);
-#else
-    close(sock);
-#endif
+    closeSocket(sock);
+    outPkt.header = respHdr;
+    outPkt.payload = std::move(respPayload);
     return true;
 }
 

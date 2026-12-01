@@ -11,8 +11,25 @@
 #include "micag/micag.hpp"
 #include "micag/transport.hpp"
 #include "micag/aidl.hpp"
+#include <algorithm>
+#include <charconv>
 #include <iostream>
 #include <string>
+#include <string_view>
+
+namespace {
+bool parsePort(std::string_view text, uint16_t& outPort) {
+    uint32_t parsed = 0;
+    const auto* begin = text.data();
+    const auto* end = text.data() + text.size();
+    auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end || parsed == 0 || parsed > 65535u) {
+        return false;
+    }
+    outPort = static_cast<uint16_t>(parsed);
+    return true;
+}
+}
 
 int main(int argc, char* argv[]) {
     std::cout << "===============================================================================\n";
@@ -27,7 +44,7 @@ int main(int argc, char* argv[]) {
     bool oneShot = false;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
+        std::string_view arg = argv[i];
         if (arg == "--one-shot" || arg == "--test") {
             oneShot = true;
         } else if (arg == "--package" && i + 1 < argc) {
@@ -36,6 +53,11 @@ int main(int argc, char* argv[]) {
             targetNonce = argv[++i];
         } else if (arg == "--host" && i + 1 < argc) {
             hostIp = argv[++i];
+        } else if (arg == "--port" && i + 1 < argc) {
+            if (!parsePort(argv[++i], port)) {
+                std::cerr << "[MicaG-Agent] ERROR: Invalid port number (expected 1..65535).\n";
+                return 1;
+            }
         }
     }
 
@@ -78,9 +100,12 @@ int main(int argc, char* argv[]) {
     int32_t isHwAttested = 0;
     std::string tokenJwe;
 
-    respParcel.readInt32(statusCode);
-    respParcel.readInt32(isHwAttested);
-    respParcel.readString(tokenJwe);
+    if (!respParcel.readInt32(statusCode) ||
+        !respParcel.readInt32(isHwAttested) ||
+        !respParcel.readString(tokenJwe)) {
+        std::cerr << "[MicaG-Agent] ERROR: Malformed response parcel received from host daemon.\n";
+        return 1;
+    }
 
     std::cout << "[MicaG-Agent] Response received! Status Code: " << statusCode
               << ", Hardware Attested: " << (isHwAttested ? "YES (TPM 2.0)" : "NO (Software Fallback)") << "\n";

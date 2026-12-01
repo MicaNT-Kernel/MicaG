@@ -9,17 +9,30 @@
 #include "micag/micag.hpp"
 #include "micag/transport.hpp"
 #include "micag/aidl.hpp"
+#include <charconv>
 #include <iostream>
 #include <chrono>
+#include <string_view>
 #include <thread>
 #include <csignal>
-#include <atomic>
 
 namespace {
-std::atomic<bool> s_running{true};
+volatile std::sig_atomic_t s_running = 1;
 
 void handleSignal(int) {
-    s_running.store(false);
+    s_running = 0;
+}
+
+bool parsePort(std::string_view text, uint16_t& outPort) {
+    uint32_t parsed = 0;
+    const auto* begin = text.data();
+    const auto* end = text.data() + text.size();
+    auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end || parsed > 65535u) {
+        return false;
+    }
+    outPort = static_cast<uint16_t>(parsed);
+    return true;
 }
 }
 
@@ -36,11 +49,14 @@ int main(int argc, char* argv[]) {
     uint16_t listenPort = micag::MICA_DEFAULT_PORT;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
+        std::string_view arg = argv[i];
         if (arg == "--one-shot" || arg == "--test") {
             oneShot = true;
         } else if (arg == "--port" && i + 1 < argc) {
-            listenPort = static_cast<uint16_t>(std::stoi(argv[++i]));
+            if (!parsePort(argv[++i], listenPort)) {
+                std::cerr << "[MicaG] ERROR: Invalid port number (expected 0..65535).\n";
+                return 1;
+            }
         }
     }
 
@@ -66,7 +82,7 @@ int main(int argc, char* argv[]) {
         if (inPkt.header.serviceId == static_cast<uint16_t>(micag::MicaIpcServiceId::PlayIntegrity)) {
             auto res = micag::IntegrityEngine::instance().requestIntegrityToken("android.client", "test_nonce");
             outPkt.header = inPkt.header;
-            outPkt.header.commandId |= 0x80000000;
+            outPkt.header.commandId |= 0x80000000u;
             outPkt.payload.assign(res.tokenJwe.begin(), res.tokenJwe.end());
             outPkt.header.payloadSize = static_cast<uint32_t>(outPkt.payload.size());
             return true;
@@ -78,7 +94,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "[MicaG] WARNING: Could not bind TCP loopback server on port " << listenPort
                   << " (Proceeding with shared-memory transport only).\n";
     } else {
-        std::cout << "[MicaG] Hypervisor transport server listening on 127.0.0.1:" << listenPort << "\n";
+        std::cout << "[MicaG] Hypervisor transport server listening on 127.0.0.1:" << transport.activePort() << "\n";
     }
 
     std::cout << "[MicaG] Hardware Root of Trust: " << mgr.integrity().tpmManufacturer() << "\n";
@@ -93,8 +109,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    size_t loopCount = 0;
-    while (s_running.load()) {
+    while (s_running != 0) {
         micag::MicaIpcPacket pkt;
         if (ipc.receivePacket(pkt, 100)) {
             std::cout << "[MicaG] Shared memory packet: Service 0x" << std::hex << pkt.header.serviceId
@@ -108,9 +123,6 @@ int main(int argc, char* argv[]) {
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (++loopCount >= 200 && !s_running.load()) {
-            break;
-        }
     }
 
     std::cout << "[MicaG] Daemon shutting down cleanly.\n";

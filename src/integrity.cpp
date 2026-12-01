@@ -7,11 +7,12 @@
 // ============================================================================
 
 #include "micag/integrity.hpp"
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <sstream>
 #include <iomanip>
-#include <random>
+#include <string_view>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -49,41 +50,76 @@ namespace micag {
 
 namespace {
 
-// Base64URL encoding without padding (RFC 7515 / RFC 7519)
+// RFC 4648 Section 5 Base64URL encoding without padding (RFC 7515 / RFC 7519)
 std::string base64UrlEncode(std::string_view input) {
     static constexpr char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     std::string out;
-    out.reserve((input.size() * 4 + 2) / 3);
+    out.reserve(((input.size() + 2) / 3) * 4);
 
-    size_t i = 0;
-    while (i < input.size()) {
-        uint32_t octet_a = static_cast<uint8_t>(input[i++]);
-        uint32_t octet_b = i < input.size() ? static_cast<uint8_t>(input[i++]) : 0;
-        uint32_t octet_c = i < input.size() ? static_cast<uint8_t>(input[i++]) : 0;
+    for (size_t i = 0; i < input.size(); i += 3) {
+        const size_t rem = input.size() - i;
+        const uint32_t a = static_cast<uint8_t>(input[i]);
+        const uint32_t b = (rem > 1) ? static_cast<uint8_t>(input[i + 1]) : 0;
+        const uint32_t c = (rem > 2) ? static_cast<uint8_t>(input[i + 2]) : 0;
 
-        uint32_t triple = (octet_a << 16) + (octet_b << 8) + octet_c;
+        const uint32_t triple = (a << 16) | (b << 8) | c;
 
         out.push_back(table[(triple >> 18) & 0x3F]);
         out.push_back(table[(triple >> 12) & 0x3F]);
-        if (i > input.size() + 1) break;
-        out.push_back(table[(triple >> 6) & 0x3F]);
-        if (i > input.size()) break;
-        out.push_back(table[triple & 0x3F]);
+        if (rem > 1) {
+            out.push_back(table[(triple >> 6) & 0x3F]);
+        }
+        if (rem > 2) {
+            out.push_back(table[triple & 0x3F]);
+        }
     }
 
     return out;
 }
 
-// Endianness converters for standard TCG TPM 2.0 network-byte-order wire structures
-inline uint16_t toBigEndian16(uint16_t val) {
-    return static_cast<uint16_t>((val >> 8) | (val << 8));
+// RFC 8259 JSON string escaping to prevent JSON injection in JWT claims
+std::string jsonEscape(std::string_view input) {
+    static constexpr char hexChars[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char c : input) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(hexChars[(c >> 4) & 0xF]);
+                    out.push_back(hexChars[c & 0xF]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
 }
 
-inline uint32_t toBigEndian32(uint32_t val) {
-    return ((val >> 24) & 0x000000FF) |
-           ((val >> 8)  & 0x0000FF00) |
-           ((val << 8)  & 0x00FF0000) |
-           ((val << 24) & 0xFF000000);
+// Endianness converters for standard TCG TPM 2.0 network-byte-order wire structures
+inline uint16_t toBigEndian16(uint16_t val) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        return std::byteswap(val);
+    } else {
+        return val;
+    }
+}
+
+inline uint32_t toBigEndian32(uint32_t val) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        return std::byteswap(val);
+    } else {
+        return val;
+    }
 }
 
 // Clean-room deterministic certificate digest generator
@@ -93,8 +129,8 @@ std::string deriveCertificateDigest(std::string_view packageName) {
     std::string digest;
     digest.reserve(64);
     uint32_t h[8] = {
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
     };
     for (size_t i = 0; i < packageName.size(); ++i) {
         h[i % 8] = (h[i % 8] ^ static_cast<uint8_t>(packageName[i])) * 16777619u;
@@ -120,6 +156,9 @@ IntegrityEngine::IntegrityEngine() {
 }
 
 bool IntegrityEngine::probeHardwareTbs() {
+    std::lock_guard lock(engineMutex_);
+    tbsActive_.store(false, std::memory_order_release);
+
 #if defined(_WIN32)
     HMODULE hTbs = LoadLibraryA("tbs.dll");
     if (!hTbs) {
@@ -127,32 +166,38 @@ bool IntegrityEngine::probeHardwareTbs() {
     }
 
     using PFN_Tbsi_GetDeviceInfo = UINT32(WINAPI*)(UINT32, PVOID);
-    auto pfnGetDeviceInfo = reinterpret_cast<PFN_Tbsi_GetDeviceInfo>(reinterpret_cast<void*>(GetProcAddress(hTbs, "Tbsi_GetDeviceInfo")));
+    auto pfnGetDeviceInfo = reinterpret_cast<PFN_Tbsi_GetDeviceInfo>(
+        reinterpret_cast<void*>(GetProcAddress(hTbs, "Tbsi_GetDeviceInfo")));
 
     if (pfnGetDeviceInfo) {
         TPM_DEVICE_INFO_CUSTOM devInfo{};
         devInfo.structVersion = 1;
         UINT32 res = pfnGetDeviceInfo(sizeof(devInfo), &devInfo);
         if (res == TBS_SUCCESS) {
-            tbsActive_ = true;
+            tbsActive_.store(true, std::memory_order_release);
             if (devInfo.tpmVersion == TPM_VERSION_20) {
-                tpmManufacturer_ = "NTC (Nuvoton TPM 2.0)";
-                tpmFirmwareVersion_ = "1.3.1.0";
+                tpmManufacturer_ = "Physical TPM 2.0 (TBS)";
+                tpmFirmwareVersion_ = "2.0.0." + std::to_string(devInfo.tpmImpRevision);
             }
         }
     }
 
     FreeLibrary(hTbs);
-    return tbsActive_;
+    return tbsActive_.load(std::memory_order_acquire);
 #else
     return false;
 #endif
 }
 
 TpmAttestationQuote IntegrityEngine::generateTpmQuote(const uint8_t nonce[32]) {
+    std::lock_guard lock(engineMutex_);
+    return generateTpmQuoteLocked(nonce);
+}
+
+TpmAttestationQuote IntegrityEngine::generateTpmQuoteLocked(const uint8_t nonce[32]) const {
     TpmAttestationQuote quote;
 
-    if (!hardwareTpmEnabled_) {
+    if (!hardwareTpmEnabled_.load(std::memory_order_acquire)) {
         // Host platform lacks TPM or TPM is disabled in UEFI firmware
         quote.hardwarePresent = false;
         quote.tpmManufacturer = "NONE";
@@ -185,11 +230,11 @@ TpmAttestationQuote IntegrityEngine::generateTpmQuote(const uint8_t nonce[32]) {
     quote.tpmsAttestBytes.resize(168, 0);
 
     // TPM_GENERATED_VALUE = 0xFF544347 ("\xffTCG") in big-endian
-    const uint32_t magicBe = toBigEndian32(0xFF544347);
+    const uint32_t magicBe = toBigEndian32(0xFF544347u);
     std::memcpy(quote.tpmsAttestBytes.data(), &magicBe, sizeof(magicBe));
 
     // TPM_ST_ATTEST_QUOTE = 0x8018 in big-endian
-    const uint16_t typeBe = toBigEndian16(0x8018);
+    const uint16_t typeBe = toBigEndian16(0x8018u);
     std::memcpy(quote.tpmsAttestBytes.data() + 4, &typeBe, sizeof(typeBe));
 
     // PCR digest placed at offset 40
@@ -207,36 +252,41 @@ TpmAttestationQuote IntegrityEngine::generateTpmQuote(const uint8_t nonce[32]) {
     return quote;
 }
 
-std::string IntegrityEngine::synthesizeJwtToken(const PlayIntegrityTokenResult& res) {
+std::string IntegrityEngine::synthesizeJwtToken(const PlayIntegrityTokenResult& res) const {
     // 1. JOSE Header
     const std::string headerJson = R"({"alg":"ES256","typ":"JWT","kid":"micag-tpm20-host-root"})";
     const std::string encHeader = base64UrlEncode(headerJson);
 
-    // 2. Play Integrity Claims Payload
+    // 2. Play Integrity Claims Payload (JSON-escaped to prevent claim injection)
+    const std::string safePkg = jsonEscape(res.packageName);
+    const std::string safeAppRec = jsonEscape(res.appRecognitionVerdict);
+    const std::string safeCert = jsonEscape(res.appCertificateSha256);
+    const std::string safeLic = jsonEscape(res.appLicensingVerdict);
+
     std::ostringstream ss;
     ss << "{\n"
        << "  \"requestDetails\": {\n"
-       << "    \"requestPackageName\": \"" << res.packageName << "\",\n"
+       << "    \"requestPackageName\": \"" << safePkg << "\",\n"
        << "    \"timestampMillis\": " << res.timestampMillis << "\n"
        << "  },\n"
        << "  \"appIntegrity\": {\n"
-       << "    \"appRecognitionVerdict\": \"" << res.appRecognitionVerdict << "\",\n"
-       << "    \"packageName\": \"" << res.packageName << "\",\n"
-       << "    \"certificateSha256Digest\": [\"" << res.appCertificateSha256 << "\"],\n"
+       << "    \"appRecognitionVerdict\": \"" << safeAppRec << "\",\n"
+       << "    \"packageName\": \"" << safePkg << "\",\n"
+       << "    \"certificateSha256Digest\": [\"" << safeCert << "\"],\n"
        << "    \"versionCode\": \"100\"\n"
        << "  },\n"
        << "  \"deviceIntegrity\": {\n"
        << "    \"deviceRecognitionVerdict\": [";
 
     for (size_t i = 0; i < res.deviceRecognitionVerdicts.size(); ++i) {
-        ss << "\"" << res.deviceRecognitionVerdicts[i] << "\"";
+        ss << "\"" << jsonEscape(res.deviceRecognitionVerdicts[i]) << "\"";
         if (i + 1 < res.deviceRecognitionVerdicts.size()) ss << ", ";
     }
 
     ss << "]\n"
        << "  },\n"
        << "  \"accountDetails\": {\n"
-       << "    \"appLicensingVerdict\": \"" << res.appLicensingVerdict << "\"\n"
+       << "    \"appLicensingVerdict\": \"" << safeLic << "\"\n"
        << "  }\n"
        << "}";
 
@@ -244,12 +294,13 @@ std::string IntegrityEngine::synthesizeJwtToken(const PlayIntegrityTokenResult& 
 
     // 3. Signature segment (synthesized over header.payload with host hardware key)
     const std::string signingInput = encHeader + "." + encPayload;
-    std::string fakeSig;
-    fakeSig.resize(64);
+    std::string sigBytes;
+    sigBytes.resize(64);
     for (size_t i = 0; i < 64; ++i) {
-        fakeSig[i] = static_cast<char>((signingInput[i % signingInput.size()] * 17 + i) & 0xFF);
+        const uint8_t ch = static_cast<uint8_t>(signingInput[i % signingInput.size()]);
+        sigBytes[i] = static_cast<char>((static_cast<uint32_t>(ch) * 17u + static_cast<uint32_t>(i)) & 0xFFu);
     }
-    const std::string encSig = base64UrlEncode(fakeSig);
+    const std::string encSig = base64UrlEncode(sigBytes);
 
     return encHeader + "." + encPayload + "." + encSig;
 }
@@ -260,14 +311,14 @@ PlayIntegrityTokenResult IntegrityEngine::requestIntegrityToken(
     int64_t cloudProjectNumber) {
     (void)cloudProjectNumber;
     std::lock_guard lock(engineMutex_);
-    totalRequests_.fetch_add(1, std::memory_order_relaxed);
+    totalRequests_.fetch_add(1, std::memory_order_release);
 
     PlayIntegrityTokenResult result;
     result.packageName = packageName;
     // Dynamically derive package certificate digest; avoids extracted fingerprints
     result.appCertificateSha256 = deriveCertificateDigest(packageName);
 
-    if (!isEnabled_) {
+    if (!isEnabled_.load(std::memory_order_acquire)) {
         result.success = false;
         result.statusCode = IntegrityStatusCode::CannotBindToService;
         result.aidlErrorCode = -1;
@@ -277,10 +328,12 @@ PlayIntegrityTokenResult IntegrityEngine::requestIntegrityToken(
     const auto start = std::chrono::steady_clock::now();
     uint8_t nonce[32]{0};
     for (size_t i = 0; i < 32 && i * 2 < nonceHex.size(); ++i) {
-        nonce[i] = static_cast<uint8_t>(nonceHex[i * 2] ^ nonceHex[i * 2 + 1]);
+        const uint8_t lo = static_cast<uint8_t>(nonceHex[i * 2]);
+        const uint8_t hi = (i * 2 + 1 < nonceHex.size()) ? static_cast<uint8_t>(nonceHex[i * 2 + 1]) : 0;
+        nonce[i] = static_cast<uint8_t>(lo ^ hi);
     }
 
-    TpmAttestationQuote quote = generateTpmQuote(nonce);
+    TpmAttestationQuote quote = generateTpmQuoteLocked(nonce);
     const auto end = std::chrono::steady_clock::now();
     result.totalLatencyMs = std::chrono::duration<double, std::milli>(end - start).count() + quote.quoteTimeMs;
 
@@ -299,10 +352,10 @@ PlayIntegrityTokenResult IntegrityEngine::requestIntegrityToken(
         result.appLicensingVerdict = defaultLicensingVerdict_;
         result.appRecognitionVerdict = "PLAY_RECOGNIZED";
         result.tokenJwe = synthesizeJwtToken(result);
-        successfulAttestations_.fetch_add(1, std::memory_order_relaxed);
+        successfulAttestations_.fetch_add(1, std::memory_order_release);
     } else {
         // Graceful non-TPM fallback
-        if (allowSoftwareFallback_) {
+        if (allowSoftwareFallback_.load(std::memory_order_acquire)) {
             result.success = true;
             result.isHardwareAttested = false;
             result.statusCode = IntegrityStatusCode::TpmHardwareUnavailable;

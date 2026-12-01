@@ -33,6 +33,7 @@ bool NotificationService::forwardNotification(const std::string& appName, const 
 }
 
 std::vector<ForwardedNotification> NotificationService::history() const {
+    std::lock_guard lock(notifMutex_);
     return history_;
 }
 

@@ -38,25 +38,29 @@ public:
     // Host Server Operations
     bool startServer(uint16_t port = MICA_DEFAULT_PORT);
     void stopServer();
-    [[nodiscard]] bool isServerRunning() const noexcept { return isRunning_; }
-    void setPacketHandler(PacketHandler handler) { packetHandler_ = std::move(handler); }
+    [[nodiscard]] bool isServerRunning() const noexcept { return isRunning_.load(std::memory_order_acquire); }
+    void setPacketHandler(PacketHandler handler) {
+        std::lock_guard lock(handlerMutex_);
+        packetHandler_ = std::move(handler);
+    }
 
     // Guest / Client Operations
     bool sendRequest(const std::string& hostIp, uint16_t port, const MicaIpcPacket& inPkt, MicaIpcPacket& outPkt, uint32_t timeoutMs = 2000);
 
-    [[nodiscard]] uint16_t activePort() const noexcept { return activePort_; }
-    [[nodiscard]] size_t totalRequestsServiced() const noexcept { return totalRequestsServiced_; }
+    [[nodiscard]] uint16_t activePort() const noexcept { return activePort_.load(std::memory_order_acquire); }
+    [[nodiscard]] size_t totalRequestsServiced() const noexcept { return totalRequestsServiced_.load(std::memory_order_acquire); }
 
 private:
     std::atomic<bool> isRunning_{false};
-    uint16_t activePort_{MICA_DEFAULT_PORT};
+    std::atomic<uint16_t> activePort_{MICA_DEFAULT_PORT};
     uintptr_t listenSocket_{static_cast<uintptr_t>(~0ULL)};
     std::thread serverThread_{};
     PacketHandler packetHandler_{};
     std::atomic<size_t> totalRequestsServiced_{0};
     mutable std::mutex transportMutex_{};
+    mutable std::mutex handlerMutex_{};
 
-    void serverLoop();
+    void serverLoop(uintptr_t listenSock);
 };
 
 } // namespace micag

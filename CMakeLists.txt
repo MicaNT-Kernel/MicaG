@@ -5,12 +5,14 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Enforce clean warnings & optimizations
+# Enforce strict warnings without clobbering Debug/sanitizer optimization flags
 if (MSVC)
-    add_compile_options(/W4 /permissive- /utf-8 /EHsc /O2)
+    add_compile_options(/W4 /permissive- /utf-8 /EHsc)
 else()
-    add_compile_options(-Wall -Wextra -pedantic -O3)
+    add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
+
+find_package(Threads REQUIRED)
 
 # Output directories
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -32,6 +34,7 @@ set(MICAG_SOURCES
 
 add_library(micag STATIC ${MICAG_SOURCES})
 target_include_directories(micag PUBLIC include)
+target_link_libraries(micag PUBLIC Threads::Threads)
 
 if (WIN32)
     target_link_libraries(micag PUBLIC ws2_32)
@@ -52,3 +55,5 @@ target_link_libraries(micag_tests PRIVATE micag)
 # Enable CTest
 enable_testing()
 add_test(NAME MicaGVerification COMMAND micag_tests)
+add_test(NAME MicaGDaemonOneShot COMMAND micag_daemon --one-shot --port 0)
+add_test(NAME MicaGGuestAgentOneShot COMMAND micag_guest_agent --one-shot)

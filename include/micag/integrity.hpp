@@ -71,17 +71,23 @@ public:
 
     IntegrityEngine();
 
-    [[nodiscard]] bool isEnabled() const noexcept { return isEnabled_; }
-    void setEnabled(bool enabled) { isEnabled_ = enabled; }
+    [[nodiscard]] bool isEnabled() const noexcept { return isEnabled_.load(std::memory_order_acquire); }
+    void setEnabled(bool enabled) noexcept { isEnabled_.store(enabled, std::memory_order_release); }
 
-    [[nodiscard]] bool isHardwareTpmEnabled() const noexcept { return hardwareTpmEnabled_; }
-    void setHardwareTpmEnabled(bool enabled) { hardwareTpmEnabled_ = enabled; }
+    [[nodiscard]] bool isHardwareTpmEnabled() const noexcept { return hardwareTpmEnabled_.load(std::memory_order_acquire); }
+    void setHardwareTpmEnabled(bool enabled) noexcept { hardwareTpmEnabled_.store(enabled, std::memory_order_release); }
 
-    [[nodiscard]] bool isSoftwareFallbackAllowed() const noexcept { return allowSoftwareFallback_; }
-    void setSoftwareFallbackAllowed(bool allow) { allowSoftwareFallback_ = allow; }
+    [[nodiscard]] bool isSoftwareFallbackAllowed() const noexcept { return allowSoftwareFallback_.load(std::memory_order_acquire); }
+    void setSoftwareFallbackAllowed(bool allow) noexcept { allowSoftwareFallback_.store(allow, std::memory_order_release); }
 
-    [[nodiscard]] const std::string& developerLicensingVerdict() const noexcept { return defaultLicensingVerdict_; }
-    void setDeveloperLicensingVerdict(std::string verdict) { defaultLicensingVerdict_ = std::move(verdict); }
+    [[nodiscard]] std::string developerLicensingVerdict() const {
+        std::lock_guard lock(engineMutex_);
+        return defaultLicensingVerdict_;
+    }
+    void setDeveloperLicensingVerdict(std::string verdict) {
+        std::lock_guard lock(engineMutex_);
+        defaultLicensingVerdict_ = std::move(verdict);
+    }
 
     // Core Play Integrity request with graceful fallback on non-TPM hardware
     [[nodiscard]] PlayIntegrityTokenResult requestIntegrityToken(
@@ -91,19 +97,22 @@ public:
 
     [[nodiscard]] TpmAttestationQuote generateTpmQuote(const uint8_t nonce[32]);
 
-    [[nodiscard]] size_t totalRequests() const noexcept { return totalRequests_; }
-    [[nodiscard]] size_t successfulAttestations() const noexcept { return successfulAttestations_; }
-    [[nodiscard]] const std::string& tpmManufacturer() const noexcept { return tpmManufacturer_; }
-    [[nodiscard]] bool isTbsActive() const noexcept { return tbsActive_; }
+    [[nodiscard]] size_t totalRequests() const noexcept { return totalRequests_.load(std::memory_order_acquire); }
+    [[nodiscard]] size_t successfulAttestations() const noexcept { return successfulAttestations_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::string tpmManufacturer() const {
+        std::lock_guard lock(engineMutex_);
+        return tpmManufacturer_;
+    }
+    [[nodiscard]] bool isTbsActive() const noexcept { return tbsActive_.load(std::memory_order_acquire); }
 
     // Probes host platform TBS.dll and retrieves physical TPM 2.0 device information
     bool probeHardwareTbs();
 
 private:
-    bool isEnabled_{true};
-    bool hardwareTpmEnabled_{true};
-    bool allowSoftwareFallback_{true};
-    bool tbsActive_{false};
+    std::atomic<bool> isEnabled_{true};
+    std::atomic<bool> hardwareTpmEnabled_{true};
+    std::atomic<bool> allowSoftwareFallback_{true};
+    std::atomic<bool> tbsActive_{false};
     std::string defaultLicensingVerdict_{"UNLICENSED"};
     std::string tpmManufacturer_{"Intel PTT (TPM 2.0)"};
     std::string tpmFirmwareVersion_{"1.3.1.0"};
@@ -111,7 +120,8 @@ private:
     std::atomic<size_t> successfulAttestations_{0};
     mutable std::mutex engineMutex_{};
 
-    std::string synthesizeJwtToken(const PlayIntegrityTokenResult& res);
+    [[nodiscard]] TpmAttestationQuote generateTpmQuoteLocked(const uint8_t nonce[32]) const;
+    std::string synthesizeJwtToken(const PlayIntegrityTokenResult& res) const;
 };
 
 } // namespace micag

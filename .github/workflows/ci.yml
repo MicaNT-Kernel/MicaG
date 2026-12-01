@@ -2,40 +2,76 @@ name: MicaG Sovereign CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ main ]
 
 jobs:
-  build-and-test:
-    name: Build & Verify (ISO C++23)
+  windows-msvc:
+    name: Windows (MSVC) Build & CTest
     runs-on: windows-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Ninja
-        uses: ashutoshvarma/setup-ninja@master
-        with:
-          version: 1.11.1
+      - name: Configure CMake
+        run: cmake -B build
+
+      - name: Build Targets
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Run CTest
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  ubuntu-gcc:
+    name: Ubuntu (GCC) Build & CTest
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++
 
       - name: Configure CMake
-        run: |
-          cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build Targets (-j2 Concurrency)
-        run: |
-          cmake --build build --config Release -j2
+      - name: Build Targets
+        run: cmake --build build --parallel 2
 
-      - name: Run Test Verification Suite
-        run: |
-          .\build\bin\micag_tests.exe
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
 
-      - name: Verify Daemon One-Shot Startup
-        run: |
-          .\build\bin\micag_daemon.exe --one-shot
+  ubuntu-clang-sanitizers:
+    name: Ubuntu (Clang ASan + UBSan + LSan)
+    runs-on: ubuntu-latest
 
-      - name: Verify Guest Agent One-Shot Startup
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Toolchain
         run: |
-          .\build\bin\micag_guest_agent.exe --one-shot
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang llvm
+
+      - name: Configure CMake (Debug + Sanitizers)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build Targets
+        run: cmake --build build --parallel 2
+
+      - name: Run CTest under ASan + UBSan + LSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: ctest --test-dir build --output-on-failure
