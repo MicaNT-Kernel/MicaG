@@ -19,6 +19,7 @@
 #include <array>
 #include <span>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <type_traits>
 
@@ -119,6 +120,7 @@ private:
     std::atomic<uint64_t> totalPacketsProcessed_{0};
     std::atomic<double> avgLatencyMicros_{3.5};
     mutable std::mutex channelMutex_{};
+    std::condition_variable packetCv_{};
 
     void destroyControlPagesLocked() noexcept;
 

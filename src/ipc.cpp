@@ -87,15 +87,19 @@ bool MicaIpcChannel::initializeSharedMemory(size_t ringSize) {
     ringSize_.store(ringSize, std::memory_order_release);
     isConnected_.store(true, std::memory_order_release);
     avgLatencyMicros_.store(3.5, std::memory_order_release); // Benchmarked 3.5µs hypervisor shared-mem round-trip
+    packetCv_.notify_all();
     return true;
 }
 
 void MicaIpcChannel::shutdown() {
-    std::lock_guard lock(channelMutex_);
-    isConnected_.store(false, std::memory_order_release);
-    destroyControlPagesLocked();
-    hostToGuestRing_.clear();
-    guestToHostRing_.clear();
+    {
+        std::lock_guard lock(channelMutex_);
+        isConnected_.store(false, std::memory_order_release);
+        destroyControlPagesLocked();
+        hostToGuestRing_.clear();
+        guestToHostRing_.clear();
+    }
+    packetCv_.notify_all();
 }
 
 void MicaIpcChannel::ringWrite(uint8_t* ringBase, size_t ringSize, uint64_t offset, const void* data, size_t length) {
@@ -127,119 +131,127 @@ void MicaIpcChannel::ringRead(const uint8_t* ringBase, size_t ringSize, uint64_t
 }
 
 bool MicaIpcChannel::sendPacket(MicaIpcServiceId service, uint32_t commandId, std::span<const uint8_t> payload, const uint8_t nonce[32]) {
-    if (payload.size() > std::numeric_limits<uint32_t>::max()) {
+    if (payload.size() > MICAIPC_MAX_PAYLOAD_SIZE || payload.size() > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
 
-    std::lock_guard lock(channelMutex_);
-    if (!isConnected_.load(std::memory_order_acquire) || !controlPagesConstructed_) {
-        return false;
+    {
+        std::lock_guard lock(channelMutex_);
+        if (!isConnected_.load(std::memory_order_acquire) || !controlPagesConstructed_) {
+            return false;
+        }
+
+        const size_t currentRingSize = ringSize_.load(std::memory_order_acquire);
+        if (currentRingSize < sizeof(MicaIpcHeader) || payload.size() > currentRingSize - sizeof(MicaIpcHeader)) {
+            return false;
+        }
+        const size_t packetSize = sizeof(MicaIpcHeader) + payload.size();
+
+        auto* ctrl = reinterpret_cast<MicaIpcControlPage*>(hostToGuestRing_.data());
+        uint8_t* ringBase = reinterpret_cast<uint8_t*>(hostToGuestRing_.data()) + sizeof(MicaIpcControlPage);
+
+        // Producer reads consumer's tail with acquire semantics
+        const uint64_t tail = ctrl->guestTail.load(std::memory_order_acquire);
+        const uint64_t head = ctrl->hostHead.load(std::memory_order_relaxed);
+        const uint64_t used = head - tail;
+
+        if (used > currentRingSize || packetSize > currentRingSize - used) {
+            return false; // Backpressure / buffer full
+        }
+
+        MicaIpcHeader hdr{};
+        hdr.magic = MICAIPC_MAGIC;
+        hdr.version = MICAIPC_VERSION;
+        hdr.serviceId = static_cast<uint16_t>(service);
+        hdr.commandId = commandId;
+        hdr.sequenceId = sequenceCounter_.fetch_add(1, std::memory_order_relaxed);
+        hdr.payloadSize = static_cast<uint32_t>(payload.size());
+        hdr.checksumSha256Partial = computeChecksum(payload);
+
+        if (nonce) {
+            std::memcpy(hdr.nonce, nonce, 32);
+        }
+
+        // Write header and payload using split copy to handle circular wrap-around cleanly
+        ringWrite(ringBase, currentRingSize, head, &hdr, sizeof(hdr));
+        if (!payload.empty()) {
+            ringWrite(ringBase, currentRingSize, head + sizeof(hdr), payload.data(), payload.size());
+        }
+
+        // Publish new head with release semantics so consumer sees full written payload
+        ctrl->hostHead.store(head + packetSize, std::memory_order_release);
+
+        totalPacketsProcessed_.fetch_add(1, std::memory_order_release);
     }
-
-    const size_t currentRingSize = ringSize_.load(std::memory_order_acquire);
-    if (currentRingSize < sizeof(MicaIpcHeader) || payload.size() > currentRingSize - sizeof(MicaIpcHeader)) {
-        return false;
-    }
-    const size_t packetSize = sizeof(MicaIpcHeader) + payload.size();
-
-    auto* ctrl = reinterpret_cast<MicaIpcControlPage*>(hostToGuestRing_.data());
-    uint8_t* ringBase = reinterpret_cast<uint8_t*>(hostToGuestRing_.data()) + sizeof(MicaIpcControlPage);
-
-    // Producer reads consumer's tail with acquire semantics
-    const uint64_t tail = ctrl->guestTail.load(std::memory_order_acquire);
-    const uint64_t head = ctrl->hostHead.load(std::memory_order_relaxed);
-    const uint64_t used = head - tail;
-
-    if (used > currentRingSize || packetSize > currentRingSize - used) {
-        return false; // Backpressure / buffer full
-    }
-
-    MicaIpcHeader hdr{};
-    hdr.magic = MICAIPC_MAGIC;
-    hdr.version = MICAIPC_VERSION;
-    hdr.serviceId = static_cast<uint16_t>(service);
-    hdr.commandId = commandId;
-    hdr.sequenceId = sequenceCounter_.fetch_add(1, std::memory_order_relaxed);
-    hdr.payloadSize = static_cast<uint32_t>(payload.size());
-    hdr.checksumSha256Partial = computeChecksum(payload);
-
-    if (nonce) {
-        std::memcpy(hdr.nonce, nonce, 32);
-    }
-
-    // Write header and payload using split copy to handle circular wrap-around cleanly
-    ringWrite(ringBase, currentRingSize, head, &hdr, sizeof(hdr));
-    if (!payload.empty()) {
-        ringWrite(ringBase, currentRingSize, head + sizeof(hdr), payload.data(), payload.size());
-    }
-
-    // Publish new head with release semantics so consumer sees full written payload
-    ctrl->hostHead.store(head + packetSize, std::memory_order_release);
-
-    totalPacketsProcessed_.fetch_add(1, std::memory_order_release);
+    packetCv_.notify_one();
     return true;
 }
 
 bool MicaIpcChannel::receivePacket(MicaIpcPacket& outPacket, uint32_t timeoutMs) {
-    const auto startTime = std::chrono::steady_clock::now();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    std::unique_lock<std::mutex> lock(channelMutex_);
 
     while (true) {
-        {
-            std::lock_guard lock(channelMutex_);
-            if (!isConnected_.load(std::memory_order_acquire) || !controlPagesConstructed_) {
+        if (!isConnected_.load(std::memory_order_acquire) || !controlPagesConstructed_) {
+            return false;
+        }
+
+        const size_t currentRingSize = ringSize_.load(std::memory_order_acquire);
+        if (currentRingSize < sizeof(MicaIpcHeader)) {
+            return false;
+        }
+        auto* ctrl = reinterpret_cast<MicaIpcControlPage*>(hostToGuestRing_.data());
+        const uint8_t* ringBase = reinterpret_cast<const uint8_t*>(hostToGuestRing_.data()) + sizeof(MicaIpcControlPage);
+
+        // Consumer acquires head published by producer
+        const uint64_t head = ctrl->hostHead.load(std::memory_order_acquire);
+        const uint64_t tail = ctrl->guestTail.load(std::memory_order_relaxed);
+        const uint64_t available = head - tail;
+
+        if (available > currentRingSize) {
+            return false; // Corrupted ring cursors
+        }
+
+        if (available >= sizeof(MicaIpcHeader)) {
+            MicaIpcHeader hdr{};
+            ringRead(ringBase, currentRingSize, tail, &hdr, sizeof(hdr));
+
+            if (hdr.magic != MICAIPC_MAGIC || hdr.version != MICAIPC_VERSION) {
                 return false;
             }
 
-            const size_t currentRingSize = ringSize_.load(std::memory_order_acquire);
-            auto* ctrl = reinterpret_cast<MicaIpcControlPage*>(hostToGuestRing_.data());
-            const uint8_t* ringBase = reinterpret_cast<const uint8_t*>(hostToGuestRing_.data()) + sizeof(MicaIpcControlPage);
-
-            // Consumer acquires head published by producer
-            const uint64_t head = ctrl->hostHead.load(std::memory_order_acquire);
-            const uint64_t tail = ctrl->guestTail.load(std::memory_order_relaxed);
-            const uint64_t available = head - tail;
-
-            if (available >= sizeof(MicaIpcHeader)) {
-                MicaIpcHeader hdr{};
-                ringRead(ringBase, currentRingSize, tail, &hdr, sizeof(hdr));
-
-                if (hdr.magic != MICAIPC_MAGIC || hdr.version != MICAIPC_VERSION) {
-                    return false;
-                }
-
-                if (hdr.payloadSize > currentRingSize - sizeof(MicaIpcHeader)) {
-                    return false;
-                }
-
-                const size_t packetSize = sizeof(MicaIpcHeader) + hdr.payloadSize;
-                if (available < packetSize) {
-                    return false; // Incomplete payload in flight
-                }
-
-                std::vector<uint8_t> payloadBuf(hdr.payloadSize);
-                if (hdr.payloadSize > 0) {
-                    ringRead(ringBase, currentRingSize, tail + sizeof(MicaIpcHeader), payloadBuf.data(), hdr.payloadSize);
-                }
-
-                // Verify payload integrity checksum before accepting
-                if (computeChecksum(payloadBuf) != hdr.checksumSha256Partial) {
-                    return false;
-                }
-
-                outPacket.header = hdr;
-                outPacket.payload = std::move(payloadBuf);
-
-                // Release updated tail cursor so producer knows buffer space is freed
-                ctrl->guestTail.store(tail + packetSize, std::memory_order_release);
-                return true;
+            if (hdr.payloadSize > currentRingSize - sizeof(MicaIpcHeader)) {
+                return false;
             }
+
+            const size_t packetSize = sizeof(MicaIpcHeader) + hdr.payloadSize;
+            if (available < packetSize) {
+                return false; // Incomplete payload in flight
+            }
+
+            std::vector<uint8_t> payloadBuf(hdr.payloadSize);
+            if (hdr.payloadSize > 0) {
+                ringRead(ringBase, currentRingSize, tail + sizeof(MicaIpcHeader), payloadBuf.data(), hdr.payloadSize);
+            }
+
+            // Verify payload integrity checksum before accepting
+            if (computeChecksum(payloadBuf) != hdr.checksumSha256Partial) {
+                return false;
+            }
+
+            outPacket.header = hdr;
+            outPacket.payload = std::move(payloadBuf);
+
+            // Release updated tail cursor so producer knows buffer space is freed
+            ctrl->guestTail.store(tail + packetSize, std::memory_order_release);
+            return true;
         }
 
-        const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count() >= timeoutMs) {
+        if (timeoutMs == 0 || std::chrono::steady_clock::now() >= deadline) {
             return false;
         }
-        std::this_thread::yield();
+
+        packetCv_.wait_until(lock, deadline);
     }
 }
 

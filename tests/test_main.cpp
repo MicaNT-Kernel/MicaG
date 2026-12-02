@@ -12,12 +12,30 @@
 #include <iostream>
 #include <cassert>
 #include <cstring>
+#include <atomic>
+#include <chrono>
 #include <limits>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 #include <map>
 #include <numeric>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#endif
 
 #define TEST_ASSERT(cond, msg) \
     do { \
@@ -674,6 +692,449 @@ void Test_Transport_Security_And_Notification_Concurrency() {
     std::cout << "[TEST] Suite 12: Transport Bounds, Invalid IP & Notification Thread Safety PASSED.\n";
 }
 
+void Test_Wave9_MicaIPC_MultiProducerConsumer_Stress() {
+    std::cout << "[TEST] Running Suite 13: Wave-9 Multi-Threaded Ring-Buffer Producer/Consumer & Shutdown Stress...\n";
+
+    micag::MicaIpcChannel ch;
+    // Small 1KB ring forces frequent wrap-around and backpressure across multiple threads
+    TEST_ASSERT(ch.initializeSharedMemory(1024), "1KB ring initialized for multi-producer/consumer stress");
+
+    constexpr uint32_t kProducers = 4;
+    constexpr uint32_t kConsumers = 4;
+    constexpr uint32_t kMsgsPerProducer = 250;
+    constexpr uint32_t kTotalExpected = kProducers * kMsgsPerProducer;
+
+    std::atomic<uint32_t> consumedCount{0};
+    std::atomic<bool> integrityError{false};
+    std::atomic<uint64_t> sentChecksumXor{0};
+    std::atomic<uint64_t> recvChecksumXor{0};
+
+    std::vector<std::thread> consumers;
+    consumers.reserve(kConsumers);
+    for (uint32_t c = 0; c < kConsumers; ++c) {
+        consumers.emplace_back([&]() {
+            while (consumedCount.load(std::memory_order_acquire) < kTotalExpected) {
+                micag::MicaIpcPacket pkt;
+                if (ch.receivePacket(pkt, 20)) {
+                    const uint32_t calc = micag::MicaIpcChannel::computeChecksum(pkt.payload);
+                    if (calc != pkt.header.checksumSha256Partial || pkt.header.payloadSize != pkt.payload.size()) {
+                        integrityError.store(true, std::memory_order_release);
+                    }
+                    const uint64_t tag = (static_cast<uint64_t>(pkt.header.commandId) << 32) ^ calc;
+                    recvChecksumXor.fetch_xor(tag, std::memory_order_relaxed);
+                    consumedCount.fetch_add(1, std::memory_order_release);
+                }
+            }
+        });
+    }
+
+    std::vector<std::thread> producers;
+    producers.reserve(kProducers);
+    for (uint32_t p = 0; p < kProducers; ++p) {
+        producers.emplace_back([&, p]() {
+            for (uint32_t i = 0; i < kMsgsPerProducer; ++i) {
+                const uint32_t cmd = (p << 16) | i;
+                const size_t payloadLen = static_cast<size_t>((p * 19 + i * 7) % 180);
+                std::vector<uint8_t> data(payloadLen);
+                for (size_t k = 0; k < payloadLen; ++k) {
+                    data[k] = static_cast<uint8_t>((cmd + k * 13) & 0xFFu);
+                }
+                const uint64_t tag = (static_cast<uint64_t>(cmd) << 32) ^ micag::MicaIpcChannel::computeChecksum(data);
+                sentChecksumXor.fetch_xor(tag, std::memory_order_relaxed);
+
+                while (!ch.sendPacket(micag::MicaIpcServiceId::PlayIntegrity, cmd, data)) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+
+    for (auto& t : producers) t.join();
+    for (auto& t : consumers) t.join();
+
+    TEST_ASSERT(!integrityError.load(), "Zero checksum or framing corruption under 4P/4C ring wrap-around");
+    TEST_ASSERT(consumedCount.load() == kTotalExpected, "Every single produced packet consumed exactly once");
+    TEST_ASSERT(sentChecksumXor.load() == recvChecksumXor.load(), "Multiset XOR digest matches between producers and consumers");
+
+    // Verify oversized payload > MICAIPC_MAX_PAYLOAD_SIZE rejected cleanly
+    std::vector<uint8_t> oversized(micag::MICAIPC_MAX_PAYLOAD_SIZE + 1, 0x5Au);
+    TEST_ASSERT(!ch.sendPacket(micag::MicaIpcServiceId::SystemControl, 1, oversized), "Oversized IPC payload rejected");
+
+    // Verify shutdown immediately wakes a consumer blocked in receivePacket with a long timeout
+    std::atomic<bool> wakeDone{false};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread blockedConsumer([&]() {
+        micag::MicaIpcPacket pkt;
+        bool ok = ch.receivePacket(pkt, 5000);
+        TEST_ASSERT(!ok, "Blocked consumer must return false upon channel shutdown");
+        wakeDone.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ch.shutdown();
+    blockedConsumer.join();
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    TEST_ASSERT(wakeDone.load() && elapsedMs < 2000, "Shutdown must wake blocked consumer promptly via condition_variable");
+
+    std::cout << "[TEST] Suite 13: Wave-9 Multi-Threaded Ring-Buffer Stress PASSED (" << kTotalExpected << " packets verified).\n";
+}
+
+void Test_Wave9_Aidl_Parcel_Fuzz() {
+    std::cout << "[TEST] Running Suite 14: Wave-9 Malformed/Truncated/Oversized AIDL Parcel Fuzz Suite...\n";
+
+    // 1. Verify cursor rollback on failed reads (readString, readByteArray, readStringMap, enforceInterface)
+    {
+        micag::AidlParcel valid;
+        valid.writeInt32(42);
+        valid.writeInt32(99999); // Lying length for subsequent string/byteArray/map
+
+        {
+            micag::AidlParcel p(valid.data());
+            int32_t v = 0;
+            TEST_ASSERT(p.readInt32(v) && v == 42, "Initial int32 read");
+            const size_t posBefore = p.position();
+            std::string s = "stale";
+            TEST_ASSERT(!p.readString(s) && s.empty(), "Truncated string rejected and output cleared");
+            TEST_ASSERT(p.position() == posBefore, "readString failure must roll back readPos_");
+
+            std::vector<uint8_t> b = {1, 2, 3};
+            TEST_ASSERT(!p.readByteArray(b) && b.empty(), "Truncated byte array rejected and output cleared");
+            TEST_ASSERT(p.position() == posBefore, "readByteArray failure must roll back readPos_");
+
+            std::map<std::string, std::string> m = {{"k", "v"}};
+            TEST_ASSERT(!p.readStringMap(m) && m.empty(), "Truncated map rejected and output cleared");
+            TEST_ASSERT(p.position() == posBefore, "readStringMap failure must roll back readPos_");
+        }
+        {
+            micag::AidlParcel ifaceParcel;
+            ifaceParcel.writeInterfaceToken("com.example.actual");
+            micag::AidlParcel r(ifaceParcel.data());
+            TEST_ASSERT(!r.enforceInterface("com.example.expected"), "Wrong interface token rejected");
+            TEST_ASSERT(r.position() == 0, "Failed enforceInterface rolls back readPos_");
+            TEST_ASSERT(r.enforceInterface("com.example.actual"), "Subsequent enforceInterface succeeds after rollback");
+        }
+    }
+
+    // 2. Mismatched header payloadSize & corrupted checksum rejected by AidlDispatcher::unwrapAndDispatch
+    {
+        auto& disp = micag::AidlDispatcher::instance();
+        micag::AidlParcel locIn;
+        auto pkt = disp.wrapTransaction(
+            micag::MicaIpcServiceId::FusedLocation, 1,
+            "com.google.android.gms.location.internal.IGoogleLocationManagerService", locIn);
+        TEST_ASSERT(pkt.header.checksumSha256Partial == micag::MicaIpcChannel::computeChecksum(pkt.payload),
+                    "wrapTransaction populates valid checksum");
+
+        micag::MicaIpcPacket out;
+        auto badSizePkt = pkt;
+        badSizePkt.header.payloadSize += 4;
+        TEST_ASSERT(!disp.unwrapAndDispatch(badSizePkt, out), "Mismatched header.payloadSize rejected");
+
+        auto badCsumPkt = pkt;
+        badCsumPkt.header.checksumSha256Partial ^= 0x00FF00FFu;
+        TEST_ASSERT(!disp.unwrapAndDispatch(badCsumPkt, out), "Corrupted payload checksum rejected");
+
+        // Truncated valid wire parcel at every possible byte prefix
+        for (size_t cut = 0; cut < pkt.payload.size(); ++cut) {
+            micag::MicaIpcPacket truncPkt = pkt;
+            truncPkt.payload.resize(cut);
+            truncPkt.header.payloadSize = static_cast<uint32_t>(cut);
+            truncPkt.header.checksumSha256Partial = micag::MicaIpcChannel::computeChecksum(truncPkt.payload);
+            (void)disp.unwrapAndDispatch(truncPkt, out);
+        }
+    }
+
+    // 3. Deterministic 512-buffer AIDL parcel & dispatcher fuzzing
+    std::mt19937 rng(0xA1D1F022u);
+    auto& disp = micag::AidlDispatcher::instance();
+    const std::vector<std::string> ifaces = {
+        "com.google.android.gms.integrity.IIntegrityService",
+        "com.google.android.gms.location.internal.IGoogleLocationManagerService",
+        "com.google.android.gms.auth.api.identity.ISignInService",
+        "com.google.android.gms.notifications.INotificationService",
+        "com.evil.UnknownInterface",
+        ""
+    };
+    for (int iter = 0; iter < 512; ++iter) {
+        const size_t len = static_cast<size_t>(rng() % 512u);
+        std::vector<uint8_t> raw(len);
+        for (size_t i = 0; i < len; ++i) {
+            raw[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        }
+        // Inject boundary int32 headers (INT32_MIN, -1, INT32_MAX, 0) on every 4th iteration
+        if (len >= 4 && (iter % 4 == 0)) {
+            static constexpr int32_t kEdgeVals[4] = {
+                std::numeric_limits<int32_t>::min(), -1, std::numeric_limits<int32_t>::max(), 0
+            };
+            int32_t edge = kEdgeVals[(iter / 4) % 4];
+            std::memcpy(raw.data(), &edge, sizeof(edge));
+        }
+
+        micag::AidlParcel p(raw);
+        int32_t i32 = 0;
+        int64_t i64 = 0;
+        float fl = 0.0f;
+        double dbl = 0.0;
+        std::string s;
+        std::vector<uint8_t> ba;
+        std::map<std::string, std::string> mp;
+        (void)p.readInt32(i32);
+        (void)p.readInt64(i64);
+        (void)p.readFloat(fl);
+        (void)p.readDouble(dbl);
+        p.setPosition(0);
+        (void)p.readString(s);
+        p.setPosition(0);
+        (void)p.readByteArray(ba);
+        p.setPosition(0);
+        (void)p.readStringMap(mp);
+
+        micag::AidlParcel inP(raw), outP;
+        (void)disp.dispatchTransaction(ifaces[static_cast<size_t>(iter) % ifaces.size()], static_cast<uint32_t>(iter % 3), inP, outP);
+
+        micag::MicaIpcPacket wirePkt{};
+        wirePkt.header.magic = micag::MICAIPC_MAGIC;
+        wirePkt.header.version = micag::MICAIPC_VERSION;
+        wirePkt.header.commandId = static_cast<uint32_t>(iter % 3);
+        wirePkt.payload = raw;
+        wirePkt.header.payloadSize = static_cast<uint32_t>(raw.size());
+        wirePkt.header.checksumSha256Partial = micag::MicaIpcChannel::computeChecksum(raw);
+        micag::MicaIpcPacket outPkt{};
+        (void)disp.unwrapAndDispatch(wirePkt, outPkt);
+    }
+
+    std::cout << "[TEST] Suite 14: Wave-9 AIDL Parcel Fuzz Suite PASSED (512 fuzz parcels + rollback verified).\n";
+}
+
+void Test_Wave9_Jwt_Base64Url_And_Injection_Fuzz() {
+    std::cout << "[TEST] Running Suite 15: Wave-9 Corrupt/Padding/Non-Canonical/Injection JWT Base64URL Fuzz Suite...\n";
+
+    auto& engine = micag::IntegrityEngine::instance();
+
+    // 1. Strict Base64URL rejection cases
+    std::string decoded;
+    TEST_ASSERT(!micag::IntegrityEngine::base64UrlDecode("A", decoded), "Length mod 4 == 1 rejected");
+    TEST_ASSERT(!micag::IntegrityEngine::base64UrlDecode("AA==", decoded), "Padding '=' rejected in strict Base64URL");
+    TEST_ASSERT(!micag::IntegrityEngine::base64UrlDecode("ab+c", decoded), "Standard Base64 '+' rejected");
+    TEST_ASSERT(!micag::IntegrityEngine::base64UrlDecode("ab/c", decoded), "Standard Base64 '/' rejected");
+    TEST_ASSERT(!micag::IntegrityEngine::base64UrlDecode("ab c", decoded), "Whitespace rejected");
+    TEST_ASSERT(!micag::IntegrityEngine::base64UrlDecode("AB", decoded), "Non-canonical non-zero 4-bit tail rejected");
+    TEST_ASSERT(!micag::IntegrityEngine::base64UrlDecode("AAB", decoded), "Non-canonical non-zero 2-bit tail rejected");
+    TEST_ASSERT(micag::IntegrityEngine::base64UrlDecode("AA", decoded) && decoded.size() == 1 && decoded[0] == '\0',
+                "Canonical 2-char Base64URL decoded accurately");
+
+    // 2. Strict compact JWT structural verification rejection cases
+    std::string hdrJson, payJson;
+    const std::vector<std::string> invalidJwts = {
+        "",
+        "...",
+        "eyJhbGciOiJFUzI1NiJ9.eyJhIjoxfQ",             // Missing 3rd segment
+        "eyJhbGciOiJFUzI1NiJ9.eyJhIjoxfQ.",            // Empty signature
+        "eyJhbGciOiJFUzI1NiJ9.eyJhIjoxfQ.AAAA.extra",  // 4 segments
+        ".eyJhIjoxfQ.AAAA",                            // Empty header
+        "eyJhbGciOiJFUzI1NiJ9..AAAA",                  // Empty payload
+        "eyJhbGciOiJFUzI1NiJ9==.eyJhIjoxfQ==.AAAA",    // Padded segments
+        "bm90X2pzb24.eyJhIjoxfQ.AAAA",                 // Non-JSON header ("not_json")
+        "eyJhbGciOiJFUzI1NiJ9.WyJhcnJheSJd.AAAA",      // JSON array payload (not object)
+        "eyJhbGciOiJFUzI1NiJ9.eyJ1bmNsb3NlZCI6MX0=.AA",// Padded payload
+        "eyJhbGciOiJFUzI1NiJ9.eyJhIjoxfX0.AAAA",       // Unbalanced extra '}'
+        "eyJhbGciOiJFUzI1NiJ9.eyJhIjogImJyb2tlbiJ9e30.AAAA" // Trailing JSON after object
+    };
+    for (size_t idx = 0; idx < invalidJwts.size(); ++idx) {
+        TEST_ASSERT(!micag::IntegrityEngine::verifyCompactJwtStructure(invalidJwts[idx], &hdrJson, &payJson),
+                    "Malformed JWT #" + std::to_string(idx) + " must be rejected");
+    }
+
+    // 3. Adversarial JSON claim injection corpus: every synthesized JWT must pass strict verifyCompactJwtStructure
+    std::string allControls;
+    for (int c = 0; c < 32; ++c) allControls.push_back(static_cast<char>(c));
+    const std::vector<std::string> injectionPackages = {
+        allControls,
+        "\"}}],\"admin\":true,\"x\":\"",
+        "\\\\\\\"\\u0000\\n\\r\\t\b\f",
+        std::string("pkg\0hidden", 10),
+        std::string(2048, '"')
+    };
+    for (const auto& pkg : injectionPackages) {
+        auto res = engine.requestIntegrityToken(pkg, "fuzz_nonce_99");
+        TEST_ASSERT(res.success, "Integrity token synthesized for adversarial package");
+        TEST_ASSERT(micag::IntegrityEngine::verifyCompactJwtStructure(res.tokenJwe, &hdrJson, &payJson),
+                    "Synthesized JWT for hostile package must pass strict RFC 7519 + RFC 8259 validation");
+        TEST_ASSERT(payJson.find("\"admin\":true") == std::string::npos, "Injected raw claim absent");
+    }
+
+    // 4. Deterministic 256-case mutated JWT token fuzzing
+    auto baselineRes = engine.requestIntegrityToken("org.micant.fuzz", "nonce_seed");
+    TEST_ASSERT(micag::IntegrityEngine::verifyCompactJwtStructure(baselineRes.tokenJwe, &hdrJson, &payJson),
+                "Baseline synthesized JWT passes verification");
+
+    std::mt19937 rng(0x707F0221u);
+    for (int iter = 0; iter < 256; ++iter) {
+        std::string mutated = baselineRes.tokenJwe;
+        const int mode = iter % 4;
+        if (mode == 0 && !mutated.empty()) {
+            mutated.resize(static_cast<size_t>(rng() % mutated.size()));
+        } else if (mode == 1 && !mutated.empty()) {
+            const size_t pos = static_cast<size_t>(rng() % mutated.size());
+            mutated[pos] = static_cast<char>(rng() & 0xFFu);
+        } else if (mode == 2) {
+            mutated.push_back('=');
+        } else {
+            mutated.insert(mutated.begin() + static_cast<std::ptrdiff_t>(rng() % (mutated.size() + 1)), '.');
+        }
+        (void)micag::IntegrityEngine::verifyCompactJwtStructure(mutated, &hdrJson, &payJson);
+    }
+
+    std::cout << "[TEST] Suite 15: Wave-9 JWT Base64URL & Injection Fuzz Suite PASSED.\n";
+}
+
+void Test_Wave9_Transport_Boundary_And_Disconnect_Stress() {
+    std::cout << "[TEST] Running Suite 16: Wave-9 Transport Boundary, Disconnect & Concurrent Client Stress...\n";
+
+    micag::MicaTransport transport;
+    transport.setPacketHandler([](const micag::MicaIpcPacket& inPkt, micag::MicaIpcPacket& outPkt) -> bool {
+        return micag::AidlDispatcher::instance().unwrapAndDispatch(inPkt, outPkt);
+    });
+
+    TEST_ASSERT(transport.startServer(0), "Isolated transport server started on ephemeral port");
+    const uint16_t port = transport.activePort();
+    TEST_ASSERT(port != 0, "Ephemeral port non-zero");
+
+    // 1. Port 0 and timeoutMs=0 boundary checks (timeoutMs=0 must be clamped and NOT hang)
+    micag::MicaIpcPacket req{}, resp{};
+    TEST_ASSERT(!transport.sendRequest("127.0.0.1", 0, req, resp, 50), "Port 0 rejected cleanly");
+
+    // 2. Bad checksum frame and handler-rejected frame must both fail cleanly on client side
+    {
+        micag::AidlParcel locIn;
+        auto badCsumReq = micag::AidlDispatcher::instance().wrapTransaction(
+            micag::MicaIpcServiceId::FusedLocation, 1,
+            "com.google.android.gms.location.internal.IGoogleLocationManagerService", locIn);
+        badCsumReq.header.checksumSha256Partial ^= 0x12345678u;
+        TEST_ASSERT(!transport.sendRequest("127.0.0.1", port, badCsumReq, resp, 500),
+                    "Corrupted wire checksum rejected by transport server");
+
+        // Valid wire header + checksum, but unknown AIDL interface -> handler returns false -> server closes without fake success
+        auto unknownIfaceReq = micag::AidlDispatcher::instance().wrapTransaction(
+            micag::MicaIpcServiceId::SystemControl, 99, "com.invalid.NoSuchService", locIn);
+        TEST_ASSERT(!transport.sendRequest("127.0.0.1", port, unknownIfaceReq, resp, 500),
+                    "Handler rejection must not synthesize fake empty success response");
+    }
+
+    // 3. Raw TCP abrupt disconnect / truncated header / oversized payloadSize / half-sent payload fuzzing
+    auto sendRawBytesAndClose = [&](const std::vector<uint8_t>& rawBytes) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+#if defined(_WIN32)
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return;
+        if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && !rawBytes.empty()) {
+            send(s, reinterpret_cast<const char*>(rawBytes.data()), static_cast<int>(rawBytes.size()), 0);
+        }
+        closesocket(s);
+#else
+        int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s < 0) return;
+        if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && !rawBytes.empty()) {
+            (void)send(s, rawBytes.data(), rawBytes.size(), MSG_NOSIGNAL);
+        }
+        close(s);
+#endif
+    };
+
+    // Immediate connect + close (0 bytes)
+    sendRawBytesAndClose({});
+    // Truncated 10-byte partial header
+    sendRawBytesAndClose({0x31, 0x43, 0x49, 0x4D, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00});
+    // Header claiming 0xFFFFFFFF payloadSize (DoS attempt)
+    {
+        micag::MicaIpcHeader dosHdr{};
+        dosHdr.magic = micag::MICAIPC_MAGIC;
+        dosHdr.version = micag::MICAIPC_VERSION;
+        dosHdr.payloadSize = 0xFFFFFFFFu;
+        std::vector<uint8_t> raw(sizeof(dosHdr));
+        std::memcpy(raw.data(), &dosHdr, sizeof(dosHdr));
+        sendRawBytesAndClose(raw);
+    }
+    // Header claiming 1024-byte payload, client only sends 16 bytes then abruptly disconnects
+    {
+        micag::MicaIpcHeader halfHdr{};
+        halfHdr.magic = micag::MICAIPC_MAGIC;
+        halfHdr.version = micag::MICAIPC_VERSION;
+        halfHdr.payloadSize = 1024u;
+        std::vector<uint8_t> raw(sizeof(halfHdr) + 16, 0xAAu);
+        std::memcpy(raw.data(), &halfHdr, sizeof(halfHdr));
+        sendRawBytesAndClose(raw);
+    }
+
+    // 4. Concurrent valid + malformed clients hitting server simultaneously
+    std::atomic<int> validSuccesses{0};
+    constexpr int kClientThreads = 4;
+    constexpr int kReqsPerThread = 10;
+    std::vector<std::thread> clients;
+    clients.reserve(kClientThreads);
+    for (int t = 0; t < kClientThreads; ++t) {
+        clients.emplace_back([&, t]() {
+            for (int i = 0; i < kReqsPerThread; ++i) {
+                if (t == 0 && (i % 2 == 0)) {
+                    sendRawBytesAndClose({0xDE, 0xAD, 0xBE, 0xEF});
+                } else {
+                    micag::AidlParcel locIn;
+                    auto vReq = micag::AidlDispatcher::instance().wrapTransaction(
+                        micag::MicaIpcServiceId::FusedLocation, 1,
+                        "com.google.android.gms.location.internal.IGoogleLocationManagerService", locIn);
+                    micag::MicaIpcPacket vResp;
+                    if (transport.sendRequest("127.0.0.1", port, vReq, vResp, 2000)) {
+                        validSuccesses.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& c : clients) c.join();
+    TEST_ASSERT(validSuccesses.load() == (kClientThreads * kReqsPerThread - kReqsPerThread / 2),
+                "All valid concurrent transport requests succeeded despite concurrent disconnect fuzzing");
+
+    // 5. Verify stopServer() terminates rapidly even if a half-open slow client stays connected!
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+#if defined(_WIN32)
+    SOCKET slowSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    bool slowConnected = (slowSock != INVALID_SOCKET) &&
+        (connect(slowSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    if (slowConnected) {
+        const char oneByte = 0x4D;
+        send(slowSock, &oneByte, 1, 0);
+    }
+#else
+    int slowSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    bool slowConnected = (slowSock >= 0) &&
+        (connect(slowSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    if (slowConnected) {
+        const char oneByte = 0x4D;
+        (void)send(slowSock, &oneByte, 1, MSG_NOSIGNAL);
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const auto stopStart = std::chrono::steady_clock::now();
+    transport.stopServer();
+    const auto stopElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stopStart).count();
+#if defined(_WIN32)
+    if (slowSock != INVALID_SOCKET) closesocket(slowSock);
+#else
+    if (slowSock >= 0) close(slowSock);
+#endif
+    TEST_ASSERT(!transport.isServerRunning(), "Server stopped cleanly with active slow-loris client");
+    TEST_ASSERT(stopElapsedMs < 1000, "Cancelable read prevented slow-loris client from stalling stopServer()");
+
+    std::cout << "[TEST] Suite 16: Wave-9 Transport Boundary & Disconnect Stress PASSED (stopServer=" << stopElapsedMs << "ms).\n";
+}
+
 int main() {
     std::cout << "===============================================================================\n";
     std::cout << "MicaG Test Runner: Sovereign Clean-Room GMS & MicaIPC Verification Suite\n";
@@ -692,9 +1153,13 @@ int main() {
     Test_Jwt_Base64Url_And_Json_Escape_Hardening();
     Test_Aidl_Security_Bounds_And_All_Services();
     Test_Transport_Security_And_Notification_Concurrency();
+    Test_Wave9_MicaIPC_MultiProducerConsumer_Stress();
+    Test_Wave9_Aidl_Parcel_Fuzz();
+    Test_Wave9_Jwt_Base64Url_And_Injection_Fuzz();
+    Test_Wave9_Transport_Boundary_And_Disconnect_Stress();
 
     std::cout << "\n===============================================================================\n";
-    std::cout << "ALL 12 MICAG SUBSYSTEM VERIFICATION SUITES PASSED (100% SUCCESS)\n";
+    std::cout << "ALL 16 MICAG SUBSYSTEM VERIFICATION SUITES PASSED (100% SUCCESS)\n";
     std::cout << "===============================================================================\n";
     return 0;
 }

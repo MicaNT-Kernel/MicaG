@@ -143,7 +143,179 @@ std::string deriveCertificateDigest(std::string_view packageName) {
     return digest;
 }
 
+bool isValidJsonObjectStructure(std::string_view json) {
+    // Trim leading/trailing JSON whitespace
+    auto isWs = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t start = 0;
+    while (start < json.size() && isWs(json[start])) ++start;
+    size_t end = json.size();
+    while (end > start && isWs(json[end - 1])) --end;
+    if (end - start < 2 || json[start] != '{' || json[end - 1] != '}') {
+        return false;
+    }
+
+    int braceDepth = 0;
+    int bracketDepth = 0;
+    bool inString = false;
+    bool escaped = false;
+    bool rootClosed = false;
+
+    for (size_t i = start; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(json[i]);
+        if (rootClosed) {
+            return false; // Trailing tokens after root JSON object
+        }
+        if (inString) {
+            if (c < 0x20u) return false; // Unescaped control character in JSON string (RFC 8259)
+            if (escaped) {
+                switch (c) {
+                    case '"': case '\\': case '/': case 'b':
+                    case 'f': case 'n': case 'r': case 't':
+                        escaped = false;
+                        break;
+                    case 'u': {
+                        if (i + 4 >= end) return false;
+                        for (size_t h = 1; h <= 4; ++h) {
+                            const unsigned char hc = static_cast<unsigned char>(json[i + h]);
+                            const bool isHex = (hc >= '0' && hc <= '9') ||
+                                               (hc >= 'a' && hc <= 'f') ||
+                                               (hc >= 'A' && hc <= 'F');
+                            if (!isHex) return false;
+                        }
+                        i += 4;
+                        escaped = false;
+                        break;
+                    }
+                    default:
+                        return false; // Invalid JSON escape
+                }
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                inString = false;
+            }
+            continue;
+        }
+
+        if (c == '"') {
+            inString = true;
+        } else if (c == '{') {
+            ++braceDepth;
+        } else if (c == '}') {
+            if (braceDepth <= 0) return false;
+            --braceDepth;
+            if (braceDepth == 0 && bracketDepth == 0) {
+                rootClosed = true;
+            }
+        } else if (c == '[') {
+            ++bracketDepth;
+        } else if (c == ']') {
+            if (bracketDepth <= 0) return false;
+            --bracketDepth;
+        }
+    }
+
+    return !inString && !escaped && braceDepth == 0 && bracketDepth == 0 && rootClosed;
+}
+
 } // namespace
+
+bool IntegrityEngine::base64UrlDecode(std::string_view input, std::string& output) {
+    output.clear();
+    auto decodeChar = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '-') return 62;
+        if (c == '_') return 63;
+        return -1;
+    };
+
+    if (input.size() % 4 == 1) {
+        return false;
+    }
+
+    output.reserve((input.size() / 4) * 3 + 2);
+    size_t i = 0;
+    while (i < input.size()) {
+        const size_t rem = input.size() - i;
+        const int v0 = decodeChar(input[i]);
+        const int v1 = decodeChar(input[i + 1]);
+        if (v0 < 0 || v1 < 0) {
+            output.clear();
+            return false;
+        }
+        const int v2 = (rem > 2) ? decodeChar(input[i + 2]) : 0;
+        const int v3 = (rem > 3) ? decodeChar(input[i + 3]) : 0;
+        if (v2 < 0 || v3 < 0) {
+            output.clear();
+            return false;
+        }
+
+        // RFC 4648 Section 3.5: enforce canonical zero trailing padding bits
+        if (rem == 2 && (v1 & 0x0F) != 0) {
+            output.clear();
+            return false;
+        }
+        if (rem == 3 && (v2 & 0x03) != 0) {
+            output.clear();
+            return false;
+        }
+
+        const uint32_t triple = (static_cast<uint32_t>(v0) << 18) |
+                                (static_cast<uint32_t>(v1) << 12) |
+                                (static_cast<uint32_t>(v2) << 6) |
+                                static_cast<uint32_t>(v3);
+
+        output.push_back(static_cast<char>((triple >> 16) & 0xFFu));
+        if (rem > 2) output.push_back(static_cast<char>((triple >> 8) & 0xFFu));
+        if (rem > 3) output.push_back(static_cast<char>(triple & 0xFFu));
+        i += (rem >= 4) ? 4 : rem;
+    }
+    return true;
+}
+
+bool IntegrityEngine::verifyCompactJwtStructure(
+    std::string_view token,
+    std::string* outHeaderJson,
+    std::string* outPayloadJson) {
+    if (outHeaderJson) outHeaderJson->clear();
+    if (outPayloadJson) outPayloadJson->clear();
+
+    const size_t dot1 = token.find('.');
+    if (dot1 == std::string_view::npos || dot1 == 0) return false;
+    const size_t dot2 = token.find('.', dot1 + 1);
+    if (dot2 == std::string_view::npos || dot2 == dot1 + 1) return false;
+    if (token.find('.', dot2 + 1) != std::string_view::npos) return false;
+    if (dot2 + 1 >= token.size()) return false; // Empty signature segment
+
+    const std::string_view segHeader = token.substr(0, dot1);
+    const std::string_view segPayload = token.substr(dot1 + 1, dot2 - dot1 - 1);
+    const std::string_view segSig = token.substr(dot2 + 1);
+
+    std::string headerJson;
+    std::string payloadJson;
+    std::string sigBytes;
+    if (!base64UrlDecode(segHeader, headerJson) ||
+        !base64UrlDecode(segPayload, payloadJson) ||
+        !base64UrlDecode(segSig, sigBytes)) {
+        return false;
+    }
+
+    if (headerJson.find('\0') != std::string::npos ||
+        payloadJson.find('\0') != std::string::npos ||
+        sigBytes.empty()) {
+        return false;
+    }
+
+    if (!isValidJsonObjectStructure(headerJson) || !isValidJsonObjectStructure(payloadJson)) {
+        return false;
+    }
+
+    if (outHeaderJson) *outHeaderJson = std::move(headerJson);
+    if (outPayloadJson) *outPayloadJson = std::move(payloadJson);
+    return true;
+}
 
 IntegrityEngine& IntegrityEngine::instance() {
     static IntegrityEngine s_inst;

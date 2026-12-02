@@ -14,6 +14,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <array>
 #include <cstdint>
@@ -107,6 +108,15 @@ public:
 
     // Probes host platform TBS.dll and retrieves physical TPM 2.0 device information
     bool probeHardwareTbs();
+
+    // Strict RFC 4648 Section 5 unpadded Base64URL decoder (rejects padding, non-URL alphabet, non-canonical trailing bits)
+    [[nodiscard]] static bool base64UrlDecode(std::string_view input, std::string& output);
+
+    // Validates compact RFC 7519 JWT structure (3 Base64URL segments, valid JSON object header/payload, no embedded NULs)
+    [[nodiscard]] static bool verifyCompactJwtStructure(
+        std::string_view token,
+        std::string* outHeaderJson = nullptr,
+        std::string* outPayloadJson = nullptr);
 
 private:
     std::atomic<bool> isEnabled_{true};

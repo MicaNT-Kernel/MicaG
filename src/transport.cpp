@@ -53,17 +53,70 @@ void closeSocket(SOCKET sock) noexcept {
 }
 
 void setSocketTimeouts(SOCKET sock, uint32_t timeoutMs) noexcept {
+    // Clamp to >= 1ms because 0 means infinite blocking wait in both Winsock and POSIX!
+    const uint32_t clampedMs = std::max<uint32_t>(timeoutMs, 1u);
 #if defined(_WIN32)
-    DWORD tv = timeoutMs;
+    DWORD tv = clampedMs;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 #else
     timeval tv{};
-    tv.tv_sec = static_cast<time_t>(timeoutMs / 1000);
-    tv.tv_usec = static_cast<suseconds_t>((timeoutMs % 1000) * 1000);
+    tv.tv_sec = static_cast<time_t>(clampedMs / 1000);
+    tv.tv_usec = static_cast<suseconds_t>((clampedMs % 1000) * 1000);
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
+}
+
+bool waitSocketReady(SOCKET sock, bool forWrite, uint32_t waitMs) noexcept {
+#if defined(_WIN32)
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(sock, &fds);
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(waitMs / 1000);
+    tv.tv_usec = static_cast<long>((waitMs % 1000) * 1000);
+    int sel = forWrite
+        ? select(0, nullptr, &fds, nullptr, &tv)
+        : select(0, &fds, nullptr, nullptr, &tv);
+    return sel > 0;
+#else
+    pollfd pfd{};
+    pfd.fd = sock;
+    pfd.events = forWrite ? POLLOUT : POLLIN;
+    int sel = poll(&pfd, 1, static_cast<int>(waitMs));
+    return sel > 0 && ((pfd.revents & (forWrite ? POLLOUT : POLLIN)) != 0 || (pfd.revents & (POLLHUP | POLLERR)) != 0);
+#endif
+}
+
+bool readAllCancelable(SOCKET sock, uint8_t* buffer, size_t totalBytes, const std::atomic<bool>& isRunning, uint32_t maxTimeoutMs) {
+    size_t received = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<uint32_t>(maxTimeoutMs, 1u));
+    while (received < totalBytes) {
+        if (!isRunning.load(std::memory_order_acquire)) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const uint32_t sliceMs = static_cast<uint32_t>(std::min<int64_t>(std::max<int64_t>(remMs, 1), 25));
+        if (!waitSocketReady(sock, false, sliceMs)) {
+            continue;
+        }
+        const size_t chunk = std::min(totalBytes - received, kIoChunkSize);
+#if defined(_WIN32)
+        int n = recv(sock, reinterpret_cast<char*>(buffer + received), static_cast<int>(chunk), 0);
+        if (n <= 0) return false;
+        received += static_cast<size_t>(n);
+#else
+        ssize_t n = recv(sock, reinterpret_cast<char*>(buffer + received), chunk, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        received += static_cast<size_t>(n);
+#endif
+    }
+    return true;
 }
 
 bool ensureWinsock() {
@@ -246,9 +299,9 @@ void MicaTransport::serverLoop(uintptr_t listenSock) {
 
         setSocketTimeouts(cSock, kServerClientIoTimeoutMs);
 
-        // Read incoming frame with strict magic, version, and bounded payload size validation
+        // Read incoming frame with strict magic, version, checksum, and bounded payload size validation
         MicaIpcHeader hdr{};
-        if (readAll(cSock, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr))) {
+        if (readAllCancelable(cSock, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr), isRunning_, kServerClientIoTimeoutMs)) {
             if (hdr.magic == MICAIPC_MAGIC &&
                 hdr.version == MICAIPC_VERSION &&
                 hdr.payloadSize <= MICAIPC_MAX_PAYLOAD_SIZE) {
@@ -258,10 +311,14 @@ void MicaTransport::serverLoop(uintptr_t listenSock) {
 
                 bool readPayloadOk = true;
                 if (hdr.payloadSize > 0) {
-                    readPayloadOk = readAll(cSock, inPkt.payload.data(), hdr.payloadSize);
+                    readPayloadOk = readAllCancelable(cSock, inPkt.payload.data(), hdr.payloadSize, isRunning_, kServerClientIoTimeoutMs);
                 }
 
-                if (readPayloadOk) {
+                const bool checksumOk = readPayloadOk &&
+                    (hdr.checksumSha256Partial == 0 ||
+                     MicaIpcChannel::computeChecksum(inPkt.payload) == hdr.checksumSha256Partial);
+
+                if (checksumOk) {
                     MicaIpcPacket outPkt{};
                     outPkt.header = hdr;
                     outPkt.header.commandId |= 0x80000000u; // Response flag
@@ -271,14 +328,16 @@ void MicaTransport::serverLoop(uintptr_t listenSock) {
                         std::lock_guard lock(handlerMutex_);
                         handlerCopy = packetHandler_;
                     }
+                    bool handlerOk = true;
                     if (handlerCopy) {
-                        handlerCopy(inPkt, outPkt);
+                        handlerOk = handlerCopy(inPkt, outPkt);
                     }
 
-                    if (outPkt.payload.size() <= MICAIPC_MAX_PAYLOAD_SIZE) {
+                    if (handlerOk && outPkt.payload.size() <= MICAIPC_MAX_PAYLOAD_SIZE) {
                         outPkt.header.magic = MICAIPC_MAGIC;
                         outPkt.header.version = MICAIPC_VERSION;
                         outPkt.header.payloadSize = static_cast<uint32_t>(outPkt.payload.size());
+                        outPkt.header.checksumSha256Partial = MicaIpcChannel::computeChecksum(outPkt.payload);
                         bool writeOk = writeAll(cSock, reinterpret_cast<const uint8_t*>(&outPkt.header), sizeof(outPkt.header));
                         if (writeOk && !outPkt.payload.empty()) {
                             writeOk = writeAll(cSock, outPkt.payload.data(), outPkt.payload.size());
@@ -297,6 +356,7 @@ void MicaTransport::serverLoop(uintptr_t listenSock) {
 
 bool MicaTransport::sendRequest(const std::string& hostIp, uint16_t port, const MicaIpcPacket& inPkt, MicaIpcPacket& outPkt, uint32_t timeoutMs) {
     if (!ensureWinsock()) return false;
+    if (port == 0) return false;
     if (inPkt.payload.size() > MICAIPC_MAX_PAYLOAD_SIZE) return false;
 
     sockaddr_in serverAddr{};
@@ -319,6 +379,9 @@ bool MicaTransport::sendRequest(const std::string& hostIp, uint16_t port, const 
     // Send Header (with payloadSize synced to payload.size()) and Payload
     MicaIpcHeader wireHdr = inPkt.header;
     wireHdr.payloadSize = static_cast<uint32_t>(inPkt.payload.size());
+    if (wireHdr.checksumSha256Partial == 0) {
+        wireHdr.checksumSha256Partial = MicaIpcChannel::computeChecksum(inPkt.payload);
+    }
 
     if (!writeAll(sock, reinterpret_cast<const uint8_t*>(&wireHdr), sizeof(wireHdr))) {
         closeSocket(sock);
@@ -353,6 +416,12 @@ bool MicaTransport::sendRequest(const std::string& hostIp, uint16_t port, const 
             closeSocket(sock);
             return false;
         }
+    }
+
+    if (respHdr.checksumSha256Partial != 0 &&
+        MicaIpcChannel::computeChecksum(respPayload) != respHdr.checksumSha256Partial) {
+        closeSocket(sock);
+        return false;
     }
 
     closeSocket(sock);

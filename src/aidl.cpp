@@ -136,16 +136,34 @@ bool AidlParcel::readDouble(double& val) {
 }
 
 bool AidlParcel::readString(std::string& str) {
+    const size_t savedPos = readPos_;
     int32_t len = 0;
-    if (!readInt32(len)) return false;
-    if (len < 0) return false;
+    if (!readInt32(len)) {
+        readPos_ = savedPos;
+        str.clear();
+        return false;
+    }
+    if (len < 0) {
+        readPos_ = savedPos;
+        str.clear();
+        return false;
+    }
     if (len == 0) {
         str.clear();
         return true;
     }
     const size_t ulen = static_cast<size_t>(len);
-    if (readPos_ > buffer_.size() || buffer_.size() - readPos_ < ulen + 1) return false;
-    if (buffer_[readPos_ + ulen] != 0) return false; // Enforce NUL terminator integrity
+    // Overflow-safe check for ulen + 1 bytes remaining (payload + NUL terminator)
+    if (readPos_ > buffer_.size() || ulen >= buffer_.size() - readPos_) {
+        readPos_ = savedPos;
+        str.clear();
+        return false;
+    }
+    if (buffer_[readPos_ + ulen] != 0) {
+        readPos_ = savedPos;
+        str.clear();
+        return false; // Enforce NUL terminator integrity
+    }
     str.assign(reinterpret_cast<const char*>(buffer_.data() + readPos_), ulen);
     readPos_ += ulen + 1; // skip null terminator
     alignRead(4);
@@ -153,18 +171,39 @@ bool AidlParcel::readString(std::string& str) {
 }
 
 bool AidlParcel::enforceInterface(const std::string& expectedToken) {
+    const size_t savedPos = readPos_;
     std::string token;
-    if (!readString(token)) return false;
-    return (token == expectedToken);
+    if (!readString(token)) {
+        readPos_ = savedPos;
+        return false;
+    }
+    if (token != expectedToken) {
+        readPos_ = savedPos;
+        return false;
+    }
+    return true;
 }
 
 bool AidlParcel::readByteArray(std::vector<uint8_t>& outBytes) {
+    const size_t savedPos = readPos_;
     int32_t len = 0;
-    if (!readInt32(len)) return false;
-    if (len < 0) return false;
+    if (!readInt32(len)) {
+        readPos_ = savedPos;
+        outBytes.clear();
+        return false;
+    }
+    if (len < 0) {
+        readPos_ = savedPos;
+        outBytes.clear();
+        return false;
+    }
     const size_t ulen = static_cast<size_t>(len);
     // Bounds check BEFORE allocation to prevent untrusted length OOM/DoS
-    if (readPos_ > buffer_.size() || buffer_.size() - readPos_ < ulen) return false;
+    if (readPos_ > buffer_.size() || buffer_.size() - readPos_ < ulen) {
+        readPos_ = savedPos;
+        outBytes.clear();
+        return false;
+    }
     outBytes.resize(ulen);
     if (ulen > 0) {
         std::memcpy(outBytes.data(), buffer_.data() + readPos_, ulen);
@@ -175,17 +214,32 @@ bool AidlParcel::readByteArray(std::vector<uint8_t>& outBytes) {
 }
 
 bool AidlParcel::readStringMap(std::map<std::string, std::string>& outMap) {
+    const size_t savedPos = readPos_;
     int32_t count = 0;
-    if (!readInt32(count)) return false;
-    if (count < 0) return false;
+    if (!readInt32(count)) {
+        readPos_ = savedPos;
+        outMap.clear();
+        return false;
+    }
+    if (count < 0) {
+        readPos_ = savedPos;
+        outMap.clear();
+        return false;
+    }
     // Each entry requires at least two 4-byte length prefixes (8 bytes)
     if (readPos_ > buffer_.size() || static_cast<size_t>(count) > (buffer_.size() - readPos_) / 8) {
+        readPos_ = savedPos;
+        outMap.clear();
         return false;
     }
     std::map<std::string, std::string> parsed;
     for (int32_t i = 0; i < count; ++i) {
         std::string k, v;
-        if (!readString(k) || !readString(v)) return false;
+        if (!readString(k) || !readString(v)) {
+            readPos_ = savedPos;
+            outMap.clear();
+            return false;
+        }
         parsed[std::move(k)] = std::move(v);
     }
     outMap = std::move(parsed);
@@ -305,11 +359,20 @@ MicaIpcPacket AidlDispatcher::wrapTransaction(
 
     pkt.payload = wireParcel.data();
     pkt.header.payloadSize = static_cast<uint32_t>(pkt.payload.size());
+    pkt.header.checksumSha256Partial = MicaIpcChannel::computeChecksum(pkt.payload);
     return pkt;
 }
 
 bool AidlDispatcher::unwrapAndDispatch(const MicaIpcPacket& inPkt, MicaIpcPacket& outPkt) {
     if (inPkt.header.magic != MICAIPC_MAGIC || inPkt.header.version != MICAIPC_VERSION) {
+        return false;
+    }
+    if (inPkt.payload.size() > MICAIPC_MAX_PAYLOAD_SIZE ||
+        inPkt.header.payloadSize != inPkt.payload.size()) {
+        return false;
+    }
+    if (inPkt.header.checksumSha256Partial != 0 &&
+        MicaIpcChannel::computeChecksum(inPkt.payload) != inPkt.header.checksumSha256Partial) {
         return false;
     }
 
@@ -336,6 +399,7 @@ bool AidlDispatcher::unwrapAndDispatch(const MicaIpcPacket& inPkt, MicaIpcPacket
     outPkt.header.commandId |= 0x80000000u; // Response flag
     outPkt.payload = outParcel.data();
     outPkt.header.payloadSize = static_cast<uint32_t>(outPkt.payload.size());
+    outPkt.header.checksumSha256Partial = MicaIpcChannel::computeChecksum(outPkt.payload);
     return true;
 }
 
